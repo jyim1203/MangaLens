@@ -14,6 +14,7 @@
  */
 import styles from "../styles.css?inline";
 import { createLogger } from "../../shared/log";
+import { t } from "../../shared/i18n";
 import { OVERLAY_HOST_ATTR } from "../../shared/constants";
 import type { Settings } from "../../shared/settings";
 import type { PageTranslation } from "../../shared/types";
@@ -39,6 +40,14 @@ export interface OverlayManagerOptions {
   /** Called when an overlay notices its image left the DOM (viewport queue then
    *  cancels + unregisters). */
   onImageGone?: (candidateId: string) => void;
+  /**
+   * Phase 11: the user activated a failed overlay's ⚠ badge (click, Enter or
+   * Space) to retry that page. Wired to `ViewportQueue.retry`. Absent ⇒ the badge
+   * stays a passive indicator (no affordance, no handlers) — which is exactly what
+   * the region-select overlay wants, since a drag-select result has no tracked
+   * candidate to re-send.
+   */
+  onRetry?: (candidate: Candidate) => void;
 }
 
 type OverlayState = "pending" | "done" | "error";
@@ -77,6 +86,7 @@ export class OverlayManager {
   private settings: Settings;
   private readonly hostname: string;
   private readonly onImageGone?: (candidateId: string) => void;
+  private readonly onRetry?: (candidate: Candidate) => void;
   private readonly entries = new Map<string, OverlayEntry>();
   private started = false;
 
@@ -112,6 +122,7 @@ export class OverlayManager {
     this.settings = opts.settings;
     this.hostname = opts.hostname;
     this.onImageGone = opts.onImageGone;
+    this.onRetry = opts.onRetry;
   }
 
   /** Attach the shared scroll/resize listeners. Idempotent. */
@@ -164,7 +175,23 @@ export class OverlayManager {
     this.paint(entry);
   }
 
-  /** Show the ⚠ error badge; `aborted` renders nothing (silent). */
+  /**
+   * Show the ⚠ error badge; `aborted` renders nothing (silent).
+   *
+   * Phase 11: when {@link OverlayManagerOptions.onRetry} is wired the badge is a
+   * real control — hoverable (so its `title` message is finally reachable at all;
+   * before Phase 11 the whole overlay tree was `pointer-events: none`, which
+   * silently suppressed the tooltip and left `network`/`malformed`/`refusal`/
+   * `unknown` as an unexplained red glyph), clickable, focusable, and operable
+   * with Enter/Space. The `pointer-events: auto` opt-in lives in `styles.css` on
+   * `.mangalens-badge` ALONE — never the container — so §7.2's "the reader site
+   * keeps working" contract still holds everywhere else, including the whole
+   * pending/done surface. Precedent: `.mangalens-toast` already does this.
+   *
+   * No badge teardown is needed on retry: the re-send calls {@link setPending},
+   * whose `clearContent` rebuilds the container and takes the badge (and its
+   * listeners, which die with the element) with it.
+   */
   setError(candidate: Candidate, errorKind: ProviderErrorKind): void {
     const message = errorKindToMessage(errorKind);
     if (message === null) {
@@ -181,6 +208,43 @@ export class OverlayManager {
     badge.className = "mangalens-badge";
     badge.textContent = "⚠";
     badge.title = message;
+    if (this.onRetry) {
+      const retryHint = t("errorRetryHint", undefined, "click to retry");
+      badge.title = `${message} — ${retryHint}`;
+      badge.setAttribute("role", "button");
+      // WHY an explicit aria-label rather than leaning on the text content: a
+      // screen reader would otherwise announce the bare "⚠" glyph. The label
+      // carries the failure AND the affordance, matching the visual tooltip.
+      badge.setAttribute("aria-label", badge.title);
+      // Focusable so the retry is reachable without a pointer. `role="button"`
+      // alone is not operable — hence the keydown mirror below.
+      badge.setAttribute("tabindex", "0");
+      // `candidate` (not entry.candidate) is what the caller identified; the
+      // queue re-checks identity against its own record before re-sending.
+      const fire = (): void => {
+        // Guard the handler itself (rule 6): an exception must never escape into
+        // the host page from a listener we attached to the reader's document.
+        try {
+          this.onRetry?.(candidate);
+        } catch (err) {
+          log.warn("retry handler threw", err);
+        }
+      };
+      badge.addEventListener("click", (e) => {
+        // The reader's page-forward-on-click must not also fire (§7.2): this is
+        // the ONE pixel region where we deliberately take the click, so stop it
+        // from reaching the host.
+        e.preventDefault();
+        e.stopPropagation();
+        fire();
+      });
+      badge.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault(); // Space must not scroll the reader.
+        e.stopPropagation();
+        fire();
+      });
+    }
     entry.container.appendChild(badge);
     this.positionEntry(entry);
   }

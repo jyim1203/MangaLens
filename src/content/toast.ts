@@ -21,17 +21,32 @@ import type { ProviderErrorKind } from "../shared/types";
 
 const log = createLogger("toast");
 
-/** Only these two failures get a toast; everything else stays badge-only. */
-const TOASTABLE: ReadonlySet<ProviderErrorKind> = new Set(["auth", "rate-limit"]);
+/**
+ * Only these failures get a toast; everything else stays badge-only.
+ *
+ * Phase 11 added `network`: it is the one remaining kind whose cause is usually
+ * OUTSIDE the page (the connection, not this image), so a per-image badge
+ * under-reports it — a chapter that loses the network shows a scatter of red
+ * glyphs with no shared explanation. `malformed`/`refusal` stay badge-only
+ * because they are genuinely per-image verdicts, and the Phase 11 badge click now
+ * gives each one an individual retry.
+ */
+const TOASTABLE: ReadonlySet<ProviderErrorKind> = new Set([
+  "auth",
+  "rate-limit",
+  "network",
+]);
 
 /** A toast decision: render one, or stay quiet. */
 export type ToastDecision = "show" | "skip";
 
 /**
  * Decide whether to toast for `kind` given the kinds already toasted this
- * activation. Only `auth`/`rate-limit` are actionable enough to interrupt with;
- * each shows at most once (dedupe on kind), so a chapter full of auth failures
- * produces exactly one "check your API key" toast. Pure.
+ * activation. Only the {@link TOASTABLE} kinds are page-level enough to interrupt
+ * with; each shows at most once (dedupe on kind), so a chapter full of auth
+ * failures produces exactly one "check your API key" toast — and, since Phase 11,
+ * a chapter that loses the network produces exactly one network toast rather than
+ * a silent scatter of badges. Pure.
  *
  * @param kind the provider error kind of the failed request.
  * @param alreadyToasted kinds already shown since the last (re)activation.

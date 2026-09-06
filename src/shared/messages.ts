@@ -73,6 +73,21 @@ export interface TranslatePageRequest {
    * (non-`cacheOnly`) request.
    */
   cacheOnly?: boolean;
+  /**
+   * Phase 11: user-initiated retry (the ⚠ badge click). Bypasses a live NEGATIVE
+   * cache entry — and ONLY a negative one — so a `malformed`/`refusal` page the
+   * user explicitly asks to re-run actually reaches the provider instead of
+   * replaying the cached failure for the rest of its
+   * {@link import("../background/cache").NEGATIVE_TTL_MS} window.
+   *
+   * WHY it must never bypass a POSITIVE hit: a hit is a finished translation, so
+   * re-running it would re-spend the user's money for a byte-identical result.
+   * The retry's job is to unstick failures, not to invalidate successes — a user
+   * who wants a *different* translation changes a setting (which re-keys the
+   * cache) rather than clicking ⚠. Optional, so every pre-Phase-11 caller is
+   * byte-compatible (same idiom as {@link MessageMap.cancelTranslation}'s `mode`).
+   */
+  forceRefresh?: boolean;
 }
 
 /**

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   BatchLengthError,
   ProviderBase,
+  ProviderError,
   type BatchBuildContext,
   type BuildContext,
   type ProviderBaseOptions,
@@ -414,6 +415,137 @@ describe("ProviderBase — rate-limit backoff", () => {
     // 2 backoff waits, then a 3rd failing attempt with no wait left.
     expect(sleeps).toEqual([10, 20]);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("ProviderBase — network/5xx transient retry (Phase 11 §4)", () => {
+  it("retries a fetch throw and succeeds on the second attempt", async () => {
+    // The headline case: a one-second connection blip mid-chapter. Before Phase 11
+    // nothing retried this and the page kept a permanent ⚠.
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("NetworkError when attempting to fetch"))
+      .mockResolvedValueOnce(jsonResponse(VALID_OUTPUT));
+    const { provider, sleeps } = makeProvider(fetchMock);
+
+    const page = await provider.translatePage(
+      makeJob(),
+      makeSettings(),
+      new AbortController().signal,
+    );
+
+    expect(page.regions).toHaveLength(1);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(sleeps).toEqual([2000]); // first ladder rung
+  });
+
+  it("retries a 5xx (mapHttpError folds it into `network`) and succeeds", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({}, { status: 503 }))
+      .mockResolvedValueOnce(jsonResponse(VALID_OUTPUT));
+    const { provider, sleeps } = makeProvider(fetchMock);
+
+    const page = await provider.translatePage(
+      makeJob(),
+      makeSettings(),
+      new AbortController().signal,
+    );
+
+    expect(page.regions).toHaveLength(1);
+    expect(sleeps).toEqual([2000]);
+  });
+
+  it("stops at NETWORK_RETRY_ATTEMPTS — shorter than the rate-limit ladder", async () => {
+    // WHY capped at 2 while rate-limit gets 3: a 429 tells us WHEN the provider
+    // will be ready; a transport fault promises nothing, and each attempt
+    // re-uploads the whole image against the caller's timeout budget.
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError("down"));
+    const { provider, sleeps } = makeProvider(fetchMock, {
+      backoffMs: [10, 20, 30],
+    });
+
+    await expect(
+      provider.translatePage(makeJob(), makeSettings(), new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "network" });
+
+    expect(sleeps).toEqual([10, 20]); // 2 waits, NOT the third rung
+    expect(fetchMock).toHaveBeenCalledTimes(3); // initial + 2 retries
+  });
+
+  it("never retries the deterministic kinds (auth / 4xx unknown)", async () => {
+    // Repeating these just re-spends on the same verdict.
+    for (const [status, kind] of [
+      [401, "auth"],
+      [403, "auth"],
+      [400, "unknown"],
+    ] as const) {
+      const fetchMock = vi.fn().mockResolvedValue(jsonResponse({}, { status }));
+      const { provider, sleeps } = makeProvider(fetchMock);
+      await expect(
+        provider.translatePage(makeJob(), makeSettings(), new AbortController().signal),
+      ).rejects.toMatchObject({ kind });
+      expect(sleeps).toEqual([]);
+      // 400 re-enters callOnce once for the downgrade probe; neither is a backoff.
+      expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(2);
+    }
+  });
+
+  it("does not retry an abort (it is control flow, not a transient fault)", async () => {
+    const err = new DOMException("aborted", "AbortError");
+    const fetchMock = vi.fn().mockRejectedValue(err);
+    const { provider, sleeps } = makeProvider(fetchMock);
+
+    await expect(
+      provider.translatePage(makeJob(), makeSettings(), new AbortController().signal),
+    ).rejects.toMatchObject({ kind: "aborted" });
+    expect(sleeps).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps separate budgets: a rate-limit does not consume the network allowance", async () => {
+    // Sharing one counter would let a couple of 429s silently eat the network
+    // budget for a request that then hits one transport fault.
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({}, { status: 429 }))
+      .mockRejectedValueOnce(new TypeError("blip"))
+      .mockRejectedValueOnce(new TypeError("blip"))
+      .mockResolvedValueOnce(jsonResponse(VALID_OUTPUT));
+    const { provider, sleeps } = makeProvider(fetchMock, {
+      backoffMs: [10, 20, 30],
+    });
+
+    const page = await provider.translatePage(
+      makeJob(),
+      makeSettings(),
+      new AbortController().signal,
+    );
+
+    expect(page.regions).toHaveLength(1);
+    // 429 took rung 0; the two network failures took rungs 0 and 1 of their OWN
+    // budget — all four attempts ran.
+    expect(sleeps).toEqual([10, 10, 20]);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("aborting during a network backoff rejects promptly (sleep honors the signal)", async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError("down"));
+    const controller = new AbortController();
+    const provider = new TestProvider("openai", {
+      fetchFn: fetchMock,
+      // A sleep that aborts instead of waiting out the rung — the real
+      // defaultSleep rejects on the signal the same way.
+      sleep: async () => {
+        controller.abort();
+        throw new ProviderError("aborted", "aborted");
+      },
+    });
+
+    await expect(
+      provider.translatePage(makeJob(), makeSettings(), controller.signal),
+    ).rejects.toMatchObject({ kind: "aborted" });
+    expect(fetchMock).toHaveBeenCalledTimes(1); // no second attempt after the abort
   });
 });
 

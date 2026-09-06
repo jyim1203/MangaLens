@@ -773,6 +773,32 @@ export interface ViewportQueue {
   setPaused(paused: boolean): Promise<number>;
   /** Whether the queue is currently paused (Phase 7.4). */
   isPaused(): boolean;
+  /**
+   * Phase 11: re-send ONE candidate after a visible failure — the ⚠ badge click.
+   * An explicit user gesture on a specific image, so it dispatches like
+   * {@link requestAll} does (straight to the sender at priority 0) rather than
+   * through the tier planner.
+   *
+   * WHY it bypasses {@link planEnqueues} and the anchored reading window: those
+   * exist to bound AUTOMATIC spend, and the user has just asked for this one page
+   * by name. Routing a gesture through them would let the window silently swallow
+   * the click on a page outside the current horizon. For the same reason it
+   * neither arms nor disarms the translate-all intent — a retry is not a
+   * translate-all, and perturbing that state would disturb the 9.6/9.8/9.9/10
+   * dispatch machinery.
+   *
+   * WHY it must reset `requested` first: after a provider error `sendTranslate`
+   * leaves the record at `requested: true` (only the timeout/abort branches reset
+   * it), and `sendTranslate` early-returns on that flag — so without the reset the
+   * click would silently no-op. Cancelled/scrolled-away candidates are rejected by
+   * the identity re-check (an unregistered candidate has no tracked record).
+   *
+   * Paused queues are handled by `sendTranslate`'s own gate, which returns before
+   * any state flip; the candidate is simply left unrequested for resume to pick up.
+   *
+   * @param candidate the failed candidate to re-send.
+   */
+  retry(candidate: Candidate): void;
   /** Tear everything down: cancel all in-flight requests and disconnect observers. */
   stop(): void;
 }
@@ -1176,6 +1202,7 @@ export function createViewportQueue(opts: ViewportQueueOptions): ViewportQueue {
     candidate: Candidate,
     priority: number,
     timeoutMs: number = requestTimeoutMs,
+    forceRefresh = false,
   ): Promise<void> {
     const rec = tracked.get(candidate.el);
     // WHY re-check identity: a rescan may have unregistered/replaced this element
@@ -1236,6 +1263,10 @@ export function createViewportQueue(opts: ViewportQueueOptions): ViewportQueue {
           priority,
           requestId,
           targetLang: opts.targetLang,
+          // Phase 11: only the ⚠ retry path sets this; it bypasses a live
+          // NEGATIVE cache entry (never a positive hit). Omitted entirely for a
+          // normal send so the message stays byte-identical to pre-11.
+          ...(forceRefresh ? { forceRefresh: true } : {}),
           ...acquired,
         }),
         timeoutMs,
@@ -1691,6 +1722,28 @@ export function createViewportQueue(opts: ViewportQueueOptions): ViewportQueue {
 
     isPaused(): boolean {
       return paused;
+    },
+
+    retry(candidate: Candidate): void {
+      const rec = tracked.get(candidate.el);
+      // Identity re-check: a rescan may have unregistered/replaced this element
+      // between the failed send and the click (MangaDex recycles <img> elements),
+      // and a stale badge must never resurrect a candidate that is gone. An
+      // unregistered candidate simply has no record here.
+      if (!rec || rec.candidate.id !== candidate.id) return;
+      // THE WEDGE (see the interface JSDoc): the error branch of sendTranslate
+      // leaves `requested: true`, and sendTranslate early-returns on it. Reset
+      // before re-sending or the click is a silent no-op.
+      rec.requested = false;
+      rec.requestId = undefined;
+      // §1: a real send supersedes any stale window suppression, exactly as
+      // sendTranslate itself does — a user gesture is never "suppressed".
+      rec.suppressed = false;
+      // Priority 0: the user is looking at this page right now, so it outranks
+      // every prefetch/translate-all job already in the background queue.
+      // forceRefresh=true so a cached malformed/refusal verdict does not simply
+      // replay for the rest of its 10-minute TTL.
+      void sendTranslate(rec.candidate, 0, requestTimeoutMs, true);
     },
 
     async setPaused(next: boolean): Promise<number> {

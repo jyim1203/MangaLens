@@ -233,13 +233,15 @@ before(async () => {
   options.setPreference("xpinstall.signatures.required", false);
   // WHY: Firefox 153+ Marionette refuses WebDriver navigation to privileged URLs
   // (moz-extension://…, which seedSettings/translateAll drive) unless system
-  // access is granted. The flag exists since ~Firefox 138 and is inert on older
-  // versions, so the harness runs on both the 152 baseline and 153+.
-  options.addArguments("--remote-allow-system-access");
+  // access is granted. This is a geckodriver server flag, not a Firefox browser
+  // argument: passing --remote-allow-system-access through Firefox capabilities
+  // is rejected by geckodriver 0.37.1 before a session is created.
+  const service = new firefox.ServiceBuilder().addArguments("--allow-system-access");
 
   driver = await new Builder()
     .forBrowser("firefox")
     .setFirefoxOptions(options)
+    .setFirefoxService(service)
     .build();
 
   await driver.installAddon(DIST_ZIP, true);

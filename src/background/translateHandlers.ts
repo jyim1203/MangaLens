@@ -16,7 +16,9 @@
  * Phase 4 wiring (was deferred out of Phases 2/3):
  *  - Cache-first: hash the fetched bytes, look up the composite key; a hit skips
  *    the provider entirely (§7.5 "cache hits render in <50 ms"). A live negative
- *    entry re-surfaces the cached failure instead of re-hitting the provider.
+ *    entry re-surfaces the cached failure instead of re-hitting the provider —
+ *    UNLESS the caller sets `forceRefresh` (Phase 11's ⚠ retry click), which
+ *    treats a negative as a miss. A positive hit is never bypassed.
  *  - A single module-level {@link PriorityQueue} enforces the global concurrency
  *    cap (`settings.concurrency`) with viewport-priority ordering; only cache
  *    MISSES enter it, so cache hits never wait behind a full queue.
@@ -540,7 +542,7 @@ async function translateTiles(
   // round trip. WHY cache the snapped boxes (unlike the render-time trimOverlaps):
   // snap is a deterministic function of (bytes, provider box), so caching it is
   // memoization, not a lie about what the provider said.
-  const snapped = await snapPageRegions(blob, merged);
+  const snapped = await snapPageRegions(blob, merged, undefined, "solo");
   log.debug(
     `translated: ${snapped.regions.length} regions from ${prepared.tiles.length} tile(s)`,
   );
@@ -771,8 +773,15 @@ async function runBatchSingles(
       const s = singles[i]!;
       try {
         // §3: `page` is the pre-snap provider result → snap for the served page,
-        // keep `page` as rawPage for local re-snap.
-        const snapped = await snapPageRegions(s.job.payload.blob, page);
+        // keep `page` as rawPage for local re-snap. Phase 10.1: tag with the
+        // REALIZED batch size (singles.length) so the console snap-accept rate
+        // groups by N — the batch-quality decision metric.
+        const snapped = await snapPageRegions(
+          s.job.payload.blob,
+          page,
+          undefined,
+          `batch:${singles.length}`,
+        );
         s.job.resolve({ page: snapped, rawPage: page });
       } catch (err) {
         s.job.reject(err);
@@ -827,6 +836,12 @@ function sumTokens(
  *   registry, or queue — never enqueue or call the provider. A hit still returns
  *   the page and a live negative still throws its cached error (both are genuine
  *   cached results). `onStarted` is never reached for a probe (it never queues).
+ * @param forceRefresh Phase 11 user-initiated retry (⚠ badge click): treat a live
+ *   NEGATIVE entry as a miss so the request reaches the provider. A positive hit
+ *   is still served from cache (never re-spend on a success). Ignored under
+ *   `cacheOnly` — a probe that skipped its cached failure would have nothing left
+ *   to answer with and would have to report `not-cached`, which is a lie about a
+ *   page we *do* hold a (negative) result for.
  */
 export async function translateImage(
   imageUrl: string,
@@ -839,6 +854,7 @@ export async function translateImage(
   onStarted?: () => void,
   cacheOnly = false,
   requestId?: string,
+  forceRefresh = false,
 ): Promise<PageTranslation> {
   // A blob-sourced page (MangaDex etc.) ships its bytes content-side because the
   // background can't fetch a document-scoped blob URL (§7.3); otherwise fetch
@@ -898,12 +914,22 @@ export async function translateImage(
     return lookup.page;
   }
   if (lookup.status === "negative") {
-    // A recent deterministic failure is cached (PROMPTS §6.5); don't re-hit the
-    // provider. Throw the same typed error so it maps to the UI ⚠ the same way.
-    // WHY this is right even for a cacheOnly probe: a live negative IS a cached
-    // result — within its 10-min TTL the honest answer is the same error badge a
-    // real request would show.
-    throw new ProviderError(lookup.errorKind, lookup.message);
+    // Phase 11: a user-initiated retry (⚠ badge click) falls THROUGH to the miss
+    // path below — the explicit gesture is the signal that the cached verdict is
+    // no longer wanted. WHY `!cacheOnly` too: a probe must never call the
+    // provider, and a probe that merely *skipped* the negative would fall to the
+    // `cacheOnly` throw below and report `not-cached` — a lie about a page we do
+    // hold a result for. A repeat failure simply re-negative-caches (refreshing
+    // the TTL), which is the honest new verdict.
+    if (!forceRefresh || cacheOnly) {
+      // A recent deterministic failure is cached (PROMPTS §6.5); don't re-hit the
+      // provider. Throw the same typed error so it maps to the UI ⚠ the same way.
+      // WHY this is right even for a cacheOnly probe: a live negative IS a cached
+      // result — within its 10-min TTL the honest answer is the same error badge a
+      // real request would show.
+      throw new ProviderError(lookup.errorKind, lookup.message);
+    }
+    log.debug(`forced refresh past a live negative entry for ${imageUrl}`);
   }
 
   // miss / expired. A cacheOnly probe (Phase 7.6 hydrate) stops HERE — it must
@@ -1237,6 +1263,8 @@ export function createTranslateHandlers(): MessageHandlers {
           req.cacheOnly ?? false,
           // §2: register requestId → cacheKey so reprioritizeTranslation can lift it.
           req.requestId,
+          // Phase 11: the ⚠ retry click bypasses a live negative entry (only).
+          req.forceRefresh ?? false,
         );
         return { ok: true, page };
       } catch (err) {

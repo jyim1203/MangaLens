@@ -128,7 +128,7 @@ async function translateRegionImage(
   // (crop-as-tile remap), so snap against the FULL image, then clamp each snapped
   // box back to the user's selection rect — a drag-select must never paint outside
   // what was selected. Fail-soft: returns `page` unchanged on any decode fault.
-  const snapped = await snapPageRegions(blob, page, crop);
+  const snapped = await snapPageRegions(blob, page, crop, "region");
 
   // F17 must count region calls (one provider image request per crop).
   void recordUsage(usageFromPage(snapped, 1));

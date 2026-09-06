@@ -4,8 +4,10 @@
  * rects (BubbleBox / OverlayManager); this file carries the shared visuals:
  * the host reset, the pending skeleton shimmer, and the error badge.
  *
- * Everything is pointer-events: none so the reader site keeps working (§7.2);
- * the host page can never be styled by these rules (shadow isolation).
+ * Everything is pointer-events: none so the reader site keeps working (§7.2) —
+ * with exactly two deliberate opt-ins, both tiny controls the user must be able
+ * to act on: the toast card (Phase 7) and the ⚠ error badge (Phase 11). The
+ * host page can never be styled by these rules (shadow isolation).
  */
 
 :host {
@@ -90,7 +92,22 @@
   }
 }
 
-/* Error state (§7.2): a small ⚠ badge; its title carries the user message. */
+/*
+ * Error state (§7.2): a small ⚠ badge; its title carries the user message.
+ *
+ * Phase 11: this 20×20 badge is the ONE place in the overlay tree that takes
+ * pointer events. WHY it must: before Phase 11 the `title` above was dead copy —
+ * a `pointer-events: none` element never fires a tooltip — so four of the six
+ * visible failure kinds showed the user an unexplained red glyph and nothing
+ * else. It is also the retry control (click / Enter / Space), so it needs a
+ * cursor and a focus ring.
+ *
+ * The opt-in is scoped to the badge itself, which exists only in the `error`
+ * state; the container, skeleton, spinner, fills and labels all stay
+ * `pointer-events: none`, so a reader's page-forward-on-click keeps working
+ * everywhere except these 400 square pixels (and the badge's own handler stops
+ * propagation so even that click never reaches the host).
+ */
 .mangalens-badge {
   position: absolute;
   top: 4px;
@@ -104,6 +121,13 @@
   color: #fff;
   background: rgba(180, 40, 40, 0.92);
   border-radius: 50%;
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: pointer;
   user-select: none;
+}
+
+/* Keyboard reachability for the retry control (the badge carries tabindex=0). */
+.mangalens-badge:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
 }

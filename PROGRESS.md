@@ -3716,3 +3716,141 @@ to raw art and toggling back restores every translation. On a query-string reade
 Translate all then scroll shows — with debug on — one `href drift tolerated` line, zero `disarm`
 lines, and the window keeps refilling; on MangaDex (path drift) the 9.9 behavior is unchanged.
 
+
+## Phase 11 summary — recoverable failures
+
+**The defect this closes.** Ten phases in, the failure surface could not be acted
+on at all. `OverlayManager.setError` put the whole user-facing message in
+`badge.title`, but `.mangalens-badge` was `pointer-events: none` inside a
+`pointer-events: none` container — **a tooltip never fires on such an element**, so
+that string had been dead copy since Phase 7. Only `auth`/`rate-limit` also
+toasted, which left `network`, `malformed`, `refusal` and `unknown` — four of the
+six visible kinds — showing the user an unexplained red glyph and nothing else.
+Compounding it: `callWithRetry` retried ONLY `rate-limit` (`PriorityQueue` runs at
+`maxRetries: 0` by design, correctly), so a one-second blip on page 7 of 40 was
+permanent; there was no user-initiated retry anywhere; and `malformed`/`refusal`
+are negative-cached for `NEGATIVE_TTL_MS` (10 min), so even a full reload replayed
+the cached failure. `docs/PROMPTS.md:213` had specified a badge retry action since
+Phase 7 and it was never built.
+
+**§1 — the badge becomes a control.** `.mangalens-badge` opts into
+`pointer-events: auto` + `cursor: pointer` + a `:focus-visible` ring, **scoped to
+the badge alone** (which exists only in the `error` state) — container, skeleton,
+spinner, fills and labels all stay `pointer-events: none`, so §7.2's "the reader
+site keeps working" contract holds everywhere else, and the click handler
+`stopPropagation()`s so even those 400 square pixels never reach the host's
+page-forward. Precedent: `.mangalens-toast` already does exactly this. New optional
+`OverlayManagerOptions.onRetry`; when wired the badge gets `role="button"`,
+`tabindex="0"`, an `aria-label` carrying failure + affordance (a screen reader
+previously got a bare "⚠"), a click handler, and an Enter/Space keydown mirror
+(`role="button"` alone is not operable). Handler try/caught — rule 6. **Without**
+`onRetry` the badge is byte-identical to Phase 10: no role, no tabindex, no
+affordance copy — which is what the region-select surface gets, since a
+drag-select result has no tracked candidate to re-send. New key `errorRetryHint`.
+
+**§2 — `ViewportQueue.retry`, and the wedge that would have made it a silent
+no-op.** Wired via the existing late-bound closure idiom
+(`onRetry: (c) => viewportQueue?.retry(c)`, mirroring `onImageGone`). It dispatches
+straight to `sendTranslate(candidate, 0, timeout, true)` the way `requestAll` does,
+**deliberately NOT through `planEnqueues`/tier logic**: that machinery bounds
+AUTOMATIC spend, and the user has just named this page — routing a gesture through
+it would let the anchored window silently swallow the click on any page outside the
+horizon. Same reasoning: it neither arms nor disarms `translateAllIntent` (pinned
+in both directions). **The non-obvious part:** after a provider error
+`sendTranslate` leaves the record at `requested: true` (only the
+timeout/abort/not-cached branches reset it) and `sendTranslate` early-returns on
+that flag — so `retry()` MUST clear `requested`/`requestId`/`suppressed` first or
+the click does nothing. The identity re-check against `tracked` is what stops a
+stale badge resurrecting a candidate that scrolled away or whose element MangaDex
+recycled. Priority 0 so it outranks queued prefetch/translate-all work. Pause needs
+no handling — `sendTranslate`'s gate returns before any state flip.
+
+**§3 — `forceRefresh`, and its three deliberate asymmetries.** New optional
+`TranslatePageRequest.forceRefresh` (optional ⇒ pre-11 callers byte-compatible,
+same idiom as `cancelTranslation`'s `mode?`), threaded `retry()` → `sendTranslate`
+→ handler → `translateImage`, making a live NEGATIVE entry fall through to the miss
+path. (a) **A positive hit is never bypassed** — re-running a success would
+re-spend for a byte-identical result; a user wanting a *different* translation
+changes a setting, which re-keys the cache. (b) **`cacheOnly` beats
+`forceRefresh`** — a probe must never call the provider, and one that merely
+skipped its negative would report `not-cached`, a lie about a page we DO hold a
+result for. (c) A repeat failure re-negative-caches, refreshing the TTL — the
+honest new verdict. A normal send omits the field entirely, so the on-wire shape is
+unchanged for every non-retry path.
+
+**§4 — transient retry, with separate budgets.** `callWithRetry` now also retries
+`kind === "network"`, capped at `NETWORK_RETRY_ATTEMPTS = 2` rungs of the existing
+ladder. **No separate 5xx handling was needed** — `mapHttpError` already folds
+every `status >= 500` into `network` (529 already joined rate-limit). **Separate
+counters per kind**, because sharing one `attempt` would let a couple of 429s
+silently eat the network budget; both bounded, so alternating failures still
+terminate. **Shorter than the rate-limit ladder on purpose:** a 429 tells us WHEN
+the provider will be ready, a transport fault promises nothing, and each attempt
+re-uploads the whole image against the caller's `requestAllTimeoutMs`. `auth`/
+`refusal`/`malformed`/`unknown` still never retry; `aborted` is unaffected (the
+`isAbortError` check maps it before the network arm sees it) and
+`sleep(waitMs, signal)` still rejects promptly. **Accepted risk, flagged:** a fetch
+can throw AFTER the provider billed the request, so a network retry can rarely
+double-bill one page — bounded at 2 and vastly outweighed by unsticking the common
+case.
+
+**§5 — `network` joins `TOASTABLE`.** Its cause is usually outside the page (the
+connection, not this image), so a per-image badge under-reports it. `malformed`/
+`refusal` stay badge-only — genuine per-image verdicts, and §1's click now gives
+each an individual retry. Plumbing already existed (`onProviderError` fires for
+every non-aborted kind), so this was one set entry.
+
+**Deliberate call — the bad-key path was already handled, and is untouched.** The
+plan's original "fix the key, click ⚠" scenario was designed against a path that
+already works: `gate.ts`'s `translationSignature` deliberately includes `apiKey`,
+so entering a correct key classifies as `re-request` — a full teardown/re-activate
+that clears every badge and re-requests errored pages automatically. §1's click
+targets SAME-SETTINGS failures instead. `NEGATIVE_TTL_MS` also left at 10 min: the
+click bypass removes the sharp edge, and shortening it would weaken the "a stuck
+page does not hammer the provider" guarantee for the automatic path.
+
+**No version bumps** (`PROMPT_VERSION` 3 / `CACHE_VERSION` 2 / `SNAP_VERSION` 4 /
+`SETTINGS_SCHEMA_VERSION` 1 untouched) — `forceRefresh` is an additive optional
+message field, not a record-shape change. A **free** phase: zero re-spend on cached
+pages.
+
+**Tests: 932 unit (+31 net over the 901 baseline; 1 existing test re-pointed).**
+New `viewportRetry.test.ts` (10 — kept separate rather than bolted onto the two
+already-overlapping viewport suites): intent untouched in BOTH directions, the
+wedge reset, priority 0 + `forceRefresh` on the wire, a normal send omitting it,
+the anchored window bypassed, no-ops for unregistered/recycled-id/post-`stop()`,
+and the pause round-trip. New `overlayRetryBadge.test.ts` (7): role/tabindex/
+aria-label, click does NOT reach the host page, Enter+Space activate while Tab does
+not, no-`onRetry` stays passive, a throwing handler never escapes, `aborted` still
+silent, `setPending` clears the badge. New `translateHandlersForceRefresh.test.ts`
+(5) — asserts at the seam boundary (`prepareImage` called or not) rather than on a
+downstream result, so it is independent of the browser APIs the miss path needs.
+`providerBase.test.ts` +7 (fetch-throw recovered, 5xx retried, the 2-attempt cap,
+deterministic kinds never retried, abort never retried, separate budgets, abort
+during backoff). `toast.test.ts`: the pre-existing "never toasts the non-actionable
+kinds" test asserted `network → skip`, which this phase inverts — mechanically
+re-pointed to the remaining badge-only kinds (the same treatment Phase 10 gave four
+9.9 tests) plus two new ones. `npm run check` green; `npm run build` clean
+(background 59.47 kB); `npm run lint:ext` **0/0/0**.
+
+**`npm run test:e2e`: BLOCKED by a pre-existing environment fault, NOT this
+phase.** All 5 scenarios fail at WebDriver session construction with
+`InvalidArgumentError: Argument --remote-allow-system-access can't be set via
+capabilities`, before any extension code loads. **Verified pre-existing:** the
+entire Phase 11 diff was stashed, `dist/` rebuilt from the clean baseline, and the
+suite re-run — all 5 fail identically with zero Phase 11 code present. Cause is the
+toolchain: geckodriver 0.37.1 (built 2026-07-17) no longer accepts that flag as a
+browser argument via capabilities. The harness added it at `smoke.spec.mjs:238` for
+Firefox 153+ Marionette assuming it was "inert on older versions"; it is now
+actively rejected. Filed as follow-up rather than folded in here — it is a harness
+repair, not a product change, and mixing it into a behavior diff would muddy both.
+
+**Manual verification (live key + MangaDex): NOT run.** The live pass is the other
+half of this phase. Expected: hovering any ⚠ finally shows its message; tabbing to
+it gives a focus ring and Enter retries; a brief mid-chapter network kill recovers
+automatically with no badge; a longer one shows a badge + exactly ONE network toast,
+and clicking ⚠ once the network is back translates the page; a refused page's ⚠
+click makes a real provider call rather than replaying the 10-minute negative; a
+badge click never page-forwards the reader; and correcting a wrong API key clears
+badges and re-translates automatically via the gate's `re-request` (no click) —
+that long-standing path has never been confirmed live either.

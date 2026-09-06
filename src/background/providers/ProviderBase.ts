@@ -2,7 +2,8 @@
  * Provider foundation: the typed error taxonomy, the pure response pipeline
  * (parse → validate → sanitize, PROMPTS.md §6), and the abstract
  * {@link ProviderBase} class that turns a {@link TranslateJob} into a
- * {@link PageTranslation} — handling HTTP, rate-limit backoff, and a one-shot
+ * {@link PageTranslation} — handling HTTP, transient-failure backoff
+ * (rate-limit, and since Phase 11 `network`/5xx), and a one-shot
  * malformed-JSON repair retry. Concrete providers (gemini/openai/anthropic/…)
  * supply only the request shape and how to pull the model output out of their
  * envelope; everything else is shared here.
@@ -689,6 +690,30 @@ export interface ProviderBaseOptions {
 export const RATE_LIMIT_BACKOFF_MS: readonly number[] = [2000, 8000, 30000];
 
 /**
+ * How many attempts of the {@link RATE_LIMIT_BACKOFF_MS} ladder a `network`
+ * failure gets (Phase 11). Deliberately SHORTER than the rate-limit ladder.
+ *
+ * WHY retry `network` at all: `mapHttpError` folds every `status >= 500` into
+ * this kind alongside genuine fetch throws (DNS blip, connection reset, Wi-Fi
+ * handoff), and all of those are transient by nature. Before Phase 11 nothing
+ * retried them — {@link PriorityQueue} runs at `maxRetries: 0` on purpose — so a
+ * one-second outage on page 7 of a 40-page chapter left a permanent ⚠.
+ *
+ * WHY only two, and NOT the full ladder: a rate limit is the provider telling us
+ * *when* it will be ready, so waiting 30s is cooperative. A network fault carries
+ * no such promise, and each attempt re-uploads the full image — so a long ladder
+ * burns the caller's per-send timeout budget (`requestAllTimeoutMs`) on a fault
+ * that a later visibility event would retry for free anyway. Two attempts (2s,
+ * 8s) covers the transient blip; a real outage fails soft and fast.
+ *
+ * ACCEPTED RISK (cost): a fetch can throw *after* the provider received and
+ * billed the request (response lost in transit), so a retry can rarely
+ * double-bill one page. Bounded by this cap and vastly outweighed by unsticking
+ * the common transient case.
+ */
+export const NETWORK_RETRY_ATTEMPTS = 2;
+
+/**
  * Cap on how long a server-sent `retry-after` is honored. WHY: an unbounded
  * header (e.g. `retry-after: 3600`) would stall the translate job — and the
  * content script awaiting it — for an hour; past a minute the user is better
@@ -854,32 +879,66 @@ export abstract class ProviderBase implements Translator {
   }
 
   /**
-   * Call the endpoint, retrying on rate-limit with the backoff ladder. Generic
-   * over the context type + its request builder so single-page and batch share
-   * one backoff/downgrade path (the ONLY difference between them is which builder
-   * turns the context into an HTTP request).
+   * Call the endpoint, retrying transient failures with the backoff ladder.
+   * Generic over the context type + its request builder so single-page and batch
+   * share one backoff/downgrade path (the ONLY difference between them is which
+   * builder turns the context into an HTTP request).
+   *
+   * Two kinds are retried, each with its OWN attempt budget (Phase 11):
+   *  - `rate-limit` — the full {@link RATE_LIMIT_BACKOFF_MS} ladder, honoring a
+   *    server `retry-after` when present (capped at {@link MAX_RETRY_AFTER_MS}).
+   *  - `network` — the first {@link NETWORK_RETRY_ATTEMPTS} rungs of the same
+   *    ladder, with no `retry-after` to honor (a fetch throw / 5xx carries none).
+   *
+   * WHY separate counters rather than one shared `attempt`: the budgets mean
+   * different things, and sharing one would let a couple of 429s silently consume
+   * the network budget (or vice versa) for a request that then hits the other
+   * failure once. Both are bounded, so an alternating sequence still terminates
+   * (at most `backoffMs.length + NETWORK_RETRY_ATTEMPTS` retries).
+   *
+   * Every wait goes through `this.sleep(waitMs, signal)`, which rejects promptly
+   * on abort — so cancelling mid-backoff does not wait out the rung.
+   * Deterministic kinds (`auth`, `refusal`, `malformed`, `unknown`) are never
+   * retried here: repeating them just re-spends on the same verdict.
    */
   private async callWithRetry<C extends BuildContextBase>(
     ctx: C,
     buildReq: (c: C) => ProviderRequest,
     signal: AbortSignal,
   ): Promise<unknown> {
-    for (let attempt = 0; ; attempt++) {
+    let rateLimitAttempts = 0;
+    let networkAttempts = 0;
+    for (;;) {
       try {
         return await this.callOnce(ctx, buildReq, signal, true);
       } catch (err) {
-        if (
-          err instanceof ProviderError &&
-          err.kind === "rate-limit" &&
-          attempt < this.backoffMs.length
-        ) {
-          const waitMs = Math.min(
-            err.retryAfterMs ?? this.backoffMs[attempt] ?? 0,
-            MAX_RETRY_AFTER_MS,
-          );
-          log.debug(`rate limited — backing off ${waitMs}ms (attempt ${attempt + 1})`);
-          await this.sleep(waitMs, signal);
-          continue;
+        if (err instanceof ProviderError && err.kind === "rate-limit") {
+          if (rateLimitAttempts < this.backoffMs.length) {
+            const waitMs = Math.min(
+              err.retryAfterMs ?? this.backoffMs[rateLimitAttempts] ?? 0,
+              MAX_RETRY_AFTER_MS,
+            );
+            rateLimitAttempts++;
+            log.debug(
+              `rate limited — backing off ${waitMs}ms (attempt ${rateLimitAttempts})`,
+            );
+            await this.sleep(waitMs, signal);
+            continue;
+          }
+          throw err;
+        }
+        if (err instanceof ProviderError && err.kind === "network") {
+          if (networkAttempts < NETWORK_RETRY_ATTEMPTS) {
+            // No `retry-after` on a transport fault / 5xx — walk our own ladder.
+            const waitMs = this.backoffMs[networkAttempts] ?? 0;
+            networkAttempts++;
+            log.debug(
+              `network failure — backing off ${waitMs}ms (attempt ${networkAttempts})`,
+            );
+            await this.sleep(waitMs, signal);
+            continue;
+          }
+          throw err;
         }
         throw err;
       }

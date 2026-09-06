@@ -68,6 +68,12 @@ function activate(settings: Settings): void {
     // An overlay noticing its image left the DOM asks the scanner to reconcile,
     // which unregisters the candidate (cancelling its in-flight request, item 4).
     onImageGone: () => scanner?.scan(),
+    // Phase 11: activating a failed page's ⚠ badge re-sends just that page. Late-
+    // bound exactly like onImageGone above — the overlay is constructed before the
+    // queue, so the closure reads the module variable at click time (never at
+    // construction). The queue re-checks candidate identity before re-sending, and
+    // a click after teardown finds `undefined` and is a no-op.
+    onRetry: (candidate) => viewportQueue?.retry(candidate),
   });
   overlay.start();
 

@@ -43,6 +43,10 @@
     "message": "MangaLens: translation failed",
     "description": "Overlay badge message for an unclassified failure."
   },
+  "errorRetryHint": {
+    "message": "click to retry",
+    "description": "Appended to the overlay error badge's tooltip/aria-label when the badge is an actionable retry control (Phase 11)."
+  },
   "regionSelectHint": {
     "message": "Drag to select · Esc to cancel",
     "description": "Hint shown on the drag-select crosshair overlay (F10)."
@@ -84,7 +88,7 @@
     "description": "Options hint under the prefetchAhead field (Phase 9 reading-window budget guarantee)."
   },
   "optionsPagesPerRequestHint": {
-    "message": "Images per provider request. 1 = one page per request (default). 2–3 recommended for Translate all — batches pages to amortize the prompt and cut cost.",
+    "message": "Images per provider request. 1 = one page per request (recommended) — most accurate bubble placement. 2–3 batch pages on Translate all to amortize the prompt and cut cost, but reduce box precision: 2 is a mild tradeoff, 3+ noticeably degrades placement.",
     "description": "Options hint under the pagesPerRequest field (Phase 8 batching)."
   }
 }

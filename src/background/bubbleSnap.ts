@@ -27,6 +27,18 @@ import type { BBox, PageTranslation, RegionKind } from "../shared/types";
 import { isBubbleKind } from "../shared/regionKind";
 
 /**
+ * Phase 10.1 batch-quality measurement scaffolding. `snapPageRegions` tallies snap
+ * accept vs fallback per page (a fallback region renders the loose provider box —
+ * the exact batch-degradation symptom), tagged with the caller's origin so the
+ * console groups the rate by realized batch size. Emitted UNCONDITIONALLY (bypassing
+ * the debug-level gate, which a production `dist` build suppresses) because it runs
+ * in the BACKGROUND service-worker console — never the reader's page — so it is
+ * invisible to end users. Flip to false or delete when the batch fix lands; the
+ * `DEBUG_SNAP`-style flag keeps it trivially greppable (PHASE-9.5-HANDOFF idiom).
+ */
+const SNAP_STATS = true;
+
+/**
  * A minimal RGBA bitmap — the shape `getImageData` returns, so the pure core can
  * be fed synthetic typed-array fixtures with no DOM.
  */
@@ -1606,6 +1618,7 @@ export async function snapPageRegions(
   blob: Blob,
   page: PageTranslation,
   clampRect?: BBox,
+  origin?: string,
 ): Promise<PageTranslation> {
   // Nothing eligible → skip the decode entirely (a caption/SFX-only page, or the
   // drag-select of a non-bubble, pays zero snap cost).
@@ -1632,6 +1645,31 @@ export async function snapPageRegions(
 
     // Pure orchestrator: independent snaps → shared-blob split → swallow guard.
     const snaps = snapAllRegions(snapBitmap, page.regions);
+    // Phase 10.1 measurement: how many bubble/thought regions actually snapped vs
+    // fell back to the loose provider box (the batch-degradation symptom). `origin`
+    // tags the caller ("solo" / "batch:N" / "region") so a live-pass console groups
+    // the accept rate by realized batch size. Never throws (rule 6): a bad log must
+    // not break snap, so it is best-effort. A drag-select's clampRect can turn a
+    // further snap into a fallback below; `snapped` here is the pre-clamp accept
+    // count, which is the batch-quality signal we want (page paths pass no clampRect).
+    if (SNAP_STATS) {
+      try {
+        const eligible = page.regions.reduce(
+          (n, r) => (shouldSnapKind(r.kind) ? n + 1 : n),
+          0,
+        );
+        const snapped = snaps.reduce((n, s) => (s ? n + 1 : n), 0);
+        // eslint-disable-next-line no-console
+        console.log(
+          `[MangaLens:snap] ${origin ?? "solo"} ` +
+            `hash=${(page.imageHash ?? "").slice(0, 8)} ` +
+            `regions=${page.regions.length} eligible=${eligible} ` +
+            `snapped=${snapped} fallback=${eligible - snapped}`,
+        );
+      } catch {
+        /* measurement only — never break snap */
+      }
+    }
     const regions = page.regions.map((region, i) => {
       const snapped = snaps[i];
       if (!snapped) return region; // non-eligible / no accept / reverted → provider box
