@@ -7,6 +7,7 @@ import { fakeBrowser } from "@webext-core/fake-browser";
 vi.mock("webextension-polyfill", () => ({ default: fakeBrowser }));
 
 import {
+  assembleHybridBatchPages,
   assembleHybridPage,
   callWithRateGate,
   classifyCancel,
@@ -425,5 +426,125 @@ describe("translateHandlers — assembleHybridPage (Phase 12A)", () => {
     expect(pageOut.regions[0]!.translated).toBe("Morning");
     expect(pageOut.regions[1]!.kind).toBe("caption"); // preserves detector kind
     expect(pageOut.regions[1]!.translated).toBe("Meanwhile");
+  });
+
+  it("assembleHybridBatchPages demuxes multi-page crop results back onto each originating page", () => {
+    const pagesInput = [
+      {
+        imageHash: "page-1",
+        detections: [
+          { bbox: { x: 0.6, y: 0.1, w: 0.2, h: 0.2 }, kind: "bubble" as const },
+          { bbox: { x: 0.1, y: 0.4, w: 0.2, h: 0.2 }, kind: "bubble" as const },
+        ],
+      },
+      {
+        imageHash: "page-2",
+        detections: [
+          { bbox: { x: 0.3, y: 0.2, w: 0.25, h: 0.2 }, kind: "thought" as const },
+        ],
+      },
+    ];
+    const plans = [
+      {
+        width: 500,
+        height: 400,
+        cells: [
+          {
+            index: 1,
+            pageIndex: 0,
+            regionIndex: 0,
+            srcX: 0,
+            srcY: 0,
+            srcW: 100,
+            srcH: 100,
+            cellX: 0,
+            cellY: 0,
+            cellW: 100,
+            cellH: 124,
+            dstX: 0,
+            dstY: 24,
+            dstW: 100,
+            dstH: 100,
+          },
+          {
+            index: 2,
+            pageIndex: 0,
+            regionIndex: 1,
+            srcX: 0,
+            srcY: 0,
+            srcW: 100,
+            srcH: 100,
+            cellX: 116,
+            cellY: 0,
+            cellW: 100,
+            cellH: 124,
+            dstX: 116,
+            dstY: 24,
+            dstW: 100,
+            dstH: 100,
+          },
+          {
+            index: 3,
+            pageIndex: 1,
+            regionIndex: 0,
+            srcX: 0,
+            srcY: 0,
+            srcW: 100,
+            srcH: 100,
+            cellX: 232,
+            cellY: 0,
+            cellW: 100,
+            cellH: 124,
+            dstX: 232,
+            dstY: 24,
+            dstW: 100,
+            dstH: 100,
+          },
+        ],
+      },
+    ];
+    const cropResults = [
+      {
+        sourceLang: "ja",
+        tokensIn: 120,
+        tokensOut: 40,
+        items: new Map([
+          [
+            1,
+            {
+              index: 1,
+              original: "いくぞ",
+              translated: "Let's go",
+              isSfx: false,
+            },
+          ],
+          // index 2 omitted -> empty cell skipped on page 1
+          [
+            3,
+            {
+              index: 3,
+              original: "まさか…",
+              translated: "No way...",
+              isSfx: false,
+            },
+          ],
+        ]),
+      },
+    ];
+
+    const out = assembleHybridBatchPages(pagesInput, plans, cropResults, {
+      targetLang: "en",
+      model: "deepseek-chat",
+      provider: "custom",
+    });
+
+    expect(out).toHaveLength(2);
+    expect(out[0]!.imageHash).toBe("page-1");
+    expect(out[0]!.regions).toHaveLength(1);
+    expect(out[0]!.regions[0]!.translated).toBe("Let's go");
+    expect(out[1]!.imageHash).toBe("page-2");
+    expect(out[1]!.regions).toHaveLength(1);
+    expect(out[1]!.regions[0]!.kind).toBe("thought");
+    expect(out[1]!.regions[0]!.translated).toBe("No way...");
   });
 });

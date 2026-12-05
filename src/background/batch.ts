@@ -16,7 +16,7 @@
  * is a delivery mechanism, not a quality-affecting setting — folding it into the
  * key would halve cache hits for zero user benefit.
  */
-import type { ProviderSettings } from "../shared/types";
+import type { DetectionMode, DetectorModelId, ProviderSettings } from "../shared/types";
 import { resolveEffectiveModel } from "./providers/factory";
 import { BatchLengthError, ProviderError } from "./providers/ProviderBase";
 
@@ -54,6 +54,36 @@ export function clampBatchSize(pagesPerRequest: number): number {
  */
 export function batchEligible(priority: number, pagesPerRequest: number): boolean {
   return priority >= BATCH_MIN_PRIORITY && clampBatchSize(pagesPerRequest) >= 2;
+}
+
+/**
+ * Effective page-batch size for a priority-2 hybrid local-detection job. Because
+ * local detection already fixes every bubble box per page, packing crops across
+ * preloaded pages has zero box-placement penalty — so prefetch/translate-all
+ * jobs (`priority >= BATCH_MIN_PRIORITY`) batch automatically (at least
+ * {@link MAX_BATCH_SIZE}) even when `pagesPerRequest` is left at 1 for VLM.
+ * Returns `1` for visible/near (`priority < 2`) or pure `"vlm"` mode. Pure.
+ */
+export function hybridBatchSize(
+  priority: number,
+  detectionMode: DetectionMode,
+  pagesPerRequest: number,
+): number {
+  if (priority < BATCH_MIN_PRIORITY || detectionMode !== "local-server") return 1;
+  return Math.max(clampBatchSize(pagesPerRequest), MAX_BATCH_SIZE);
+}
+
+/** Batch group signature for hybrid crop batching (adds detector mode + model). */
+export function hybridBatchSignature(
+  settings: ProviderSettings,
+  prep: {
+    maxEdgePx: number;
+    jpegQuality: number;
+    detectionMode: DetectionMode;
+    detectorModel: DetectorModelId;
+  },
+): string {
+  return `${batchSignature(settings, prep)}|${encodeURIComponent(prep.detectionMode)}|${encodeURIComponent(prep.detectorModel)}`;
 }
 
 /**

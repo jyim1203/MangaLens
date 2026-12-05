@@ -44,7 +44,9 @@ export interface CropPackOptions {
 export interface PlannedCropCell {
   /** 1-based index printed on the sheet (`[1]`, `[2]`, ...) and echoed by the VLM. */
   index: number;
-  /** 0-based index into the caller's `regions` array. */
+  /** 0-based page index when packed across multiple pages (undefined in single-page plans). */
+  pageIndex?: number;
+  /** 0-based index into the caller's `regions` array (for that page). */
   regionIndex: number;
   /** Source pixel rect in the original decoded image. */
   srcX: number;
@@ -78,6 +80,7 @@ export interface RenderedCropSheet {
 
 interface RawCrop {
   index: number;
+  pageIndex?: number;
   regionIndex: number;
   srcX: number;
   srcY: number;
@@ -87,6 +90,116 @@ interface RawCrop {
   dstH: number;
   cellW: number;
   cellH: number;
+}
+
+/** Input descriptor for {@link planMultiPageCropSheets}. */
+export interface PageCropsInput {
+  imageW: number;
+  imageH: number;
+  regions: readonly DetectedRegion[];
+}
+
+/** Input descriptor for {@link renderMultiPageCropSheets}. */
+export interface PageCropsBlobInput {
+  blob: Blob;
+  regions: readonly DetectedRegion[];
+}
+
+interface ResolvedPackOptions {
+  paddingRatio: number;
+  cellMaxEdge: number;
+  maxSheetWidth: number;
+  maxCropsPerSheet: number;
+  gap: number;
+  labelBandPx: number;
+  minCellWidth: number;
+}
+
+function resolvePackOptions(options: CropPackOptions): ResolvedPackOptions {
+  return {
+    paddingRatio: Math.max(
+      0,
+      options.paddingRatio ?? DEFAULT_CROP_PADDING_RATIO,
+    ),
+    cellMaxEdge: Math.max(64, options.cellMaxEdge ?? DEFAULT_CELL_MAX_EDGE),
+    maxSheetWidth: Math.max(
+      256,
+      options.maxSheetWidth ?? DEFAULT_MAX_SHEET_WIDTH,
+    ),
+    maxCropsPerSheet: Math.max(
+      1,
+      Math.floor(options.maxCropsPerSheet ?? DEFAULT_MAX_CROPS_PER_SHEET),
+    ),
+    gap: Math.max(4, options.gap ?? DEFAULT_CROP_GAP),
+    labelBandPx: Math.max(16, options.labelBandPx ?? DEFAULT_LABEL_BAND_PX),
+    minCellWidth: Math.max(
+      40,
+      options.minCellWidth ?? DEFAULT_MIN_CELL_WIDTH,
+    ),
+  };
+}
+
+function collectRawCrops(
+  imageW: number,
+  imageH: number,
+  regions: readonly DetectedRegion[],
+  startIndex: number,
+  pageIndex: number | undefined,
+  opts: ResolvedPackOptions,
+  out: RawCrop[],
+): void {
+  if (imageW <= 0 || imageH <= 0 || regions.length === 0) return;
+  const maxAllowedW = opts.maxSheetWidth - opts.gap * 2;
+  for (let i = 0; i < regions.length; i++) {
+    const bbox = regions[i]!.bbox;
+    const padX = bbox.w * opts.paddingRatio;
+    const padY = bbox.h * opts.paddingRatio;
+    const x0 = Math.max(0, Math.floor((bbox.x - padX) * imageW + 1e-9));
+    const y0 = Math.max(0, Math.floor((bbox.y - padY) * imageH + 1e-9));
+    const x1 = Math.min(imageW, Math.ceil((bbox.x + bbox.w + padX) * imageW - 1e-9));
+    const y1 = Math.min(imageH, Math.ceil((bbox.y + bbox.h + padY) * imageH - 1e-9));
+    const srcW = Math.max(1, x1 - x0);
+    const srcH = Math.max(1, y1 - y0);
+
+    const longSide = Math.max(srcW, srcH);
+    const scale = Math.min(
+      1,
+      opts.cellMaxEdge / longSide,
+      maxAllowedW / srcW,
+    );
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+    const cellW = Math.max(opts.minCellWidth, dstW);
+    const cellH = opts.labelBandPx + dstH;
+
+    out.push({
+      index: startIndex + out.length,
+      ...(pageIndex !== undefined ? { pageIndex } : {}),
+      regionIndex: i,
+      srcX: x0,
+      srcY: y0,
+      srcW,
+      srcH,
+      dstW,
+      dstH,
+      cellW,
+      cellH,
+    });
+  }
+}
+
+function packCropStream(
+  crops: readonly RawCrop[],
+  opts: ResolvedPackOptions,
+): CropSheetPlan[] {
+  const sheets: CropSheetPlan[] = [];
+  for (let offset = 0; offset < crops.length; offset += opts.maxCropsPerSheet) {
+    const chunk = crops.slice(offset, offset + opts.maxCropsPerSheet);
+    sheets.push(
+      packSingleSheet(chunk, opts.maxSheetWidth, opts.gap, opts.labelBandPx),
+    );
+  }
+  return sheets;
 }
 
 /**
@@ -102,71 +215,30 @@ export function planCropSheets(
   options: CropPackOptions = {},
 ): CropSheetPlan[] {
   if (imageW <= 0 || imageH <= 0 || regions.length === 0) return [];
-
-  const paddingRatio = Math.max(
-    0,
-    options.paddingRatio ?? DEFAULT_CROP_PADDING_RATIO,
-  );
-  const cellMaxEdge = Math.max(64, options.cellMaxEdge ?? DEFAULT_CELL_MAX_EDGE);
-  const maxSheetWidth = Math.max(
-    256,
-    options.maxSheetWidth ?? DEFAULT_MAX_SHEET_WIDTH,
-  );
-  const maxCropsPerSheet = Math.max(
-    1,
-    Math.floor(options.maxCropsPerSheet ?? DEFAULT_MAX_CROPS_PER_SHEET),
-  );
-  const gap = Math.max(4, options.gap ?? DEFAULT_CROP_GAP);
-  const labelBandPx = Math.max(16, options.labelBandPx ?? DEFAULT_LABEL_BAND_PX);
-  const minCellWidth = Math.max(
-    40,
-    options.minCellWidth ?? DEFAULT_MIN_CELL_WIDTH,
-  );
-
+  const opts = resolvePackOptions(options);
   const crops: RawCrop[] = [];
-  for (let i = 0; i < regions.length; i++) {
-    const bbox = regions[i]!.bbox;
-    const padX = bbox.w * paddingRatio;
-    const padY = bbox.h * paddingRatio;
-    const x0 = Math.max(0, Math.floor((bbox.x - padX) * imageW + 1e-9));
-    const y0 = Math.max(0, Math.floor((bbox.y - padY) * imageH + 1e-9));
-    const x1 = Math.min(imageW, Math.ceil((bbox.x + bbox.w + padX) * imageW - 1e-9));
-    const y1 = Math.min(imageH, Math.ceil((bbox.y + bbox.h + padY) * imageH - 1e-9));
-    const srcW = Math.max(1, x1 - x0);
-    const srcH = Math.max(1, y1 - y0);
+  collectRawCrops(imageW, imageH, regions, 1, undefined, opts, crops);
+  return packCropStream(crops, opts);
+}
 
-    const longSide = Math.max(srcW, srcH);
-    const maxAllowedW = maxSheetWidth - gap * 2;
-    const scale = Math.min(
-      1,
-      cellMaxEdge / longSide,
-      maxAllowedW / srcW,
-    );
-    const dstW = Math.max(1, Math.round(srcW * scale));
-    const dstH = Math.max(1, Math.round(srcH * scale));
-    const cellW = Math.max(minCellWidth, dstW);
-    const cellH = labelBandPx + dstH;
-
-    crops.push({
-      index: crops.length + 1,
-      regionIndex: i,
-      srcX: x0,
-      srcY: y0,
-      srcW,
-      srcH,
-      dstW,
-      dstH,
-      cellW,
-      cellH,
-    });
+/**
+ * Plan one or more shelf-packed collage sheets across MULTIPLE pages (`[1]..[N]`
+ * globally across the batch). Each cell records its originating `pageIndex` and
+ * per-page `regionIndex` so a single VLM response demuxes back to every page.
+ * Pure and deterministic.
+ */
+export function planMultiPageCropSheets(
+  pages: readonly PageCropsInput[],
+  options: CropPackOptions = {},
+): CropSheetPlan[] {
+  if (pages.length === 0) return [];
+  const opts = resolvePackOptions(options);
+  const crops: RawCrop[] = [];
+  for (let p = 0; p < pages.length; p++) {
+    const page = pages[p]!;
+    collectRawCrops(page.imageW, page.imageH, page.regions, 1, p, opts, crops);
   }
-
-  const sheets: CropSheetPlan[] = [];
-  for (let offset = 0; offset < crops.length; offset += maxCropsPerSheet) {
-    const chunk = crops.slice(offset, offset + maxCropsPerSheet);
-    sheets.push(packSingleSheet(chunk, maxSheetWidth, gap, labelBandPx));
-  }
-  return sheets;
+  return packCropStream(crops, opts);
 }
 
 function packSingleSheet(
@@ -196,6 +268,7 @@ function packSingleSheet(
 
     cells.push({
       index: c.index,
+      ...(c.pageIndex !== undefined ? { pageIndex: c.pageIndex } : {}),
       regionIndex: c.regionIndex,
       srcX: c.srcX,
       srcY: c.srcY,
@@ -225,6 +298,81 @@ function packSingleSheet(
 
 // --- Thin OffscreenCanvas shell ---------------------------------------------
 
+function drawCropCell(
+  ctx: OffscreenCanvasRenderingContext2D,
+  bitmap: ImageBitmap,
+  cell: PlannedCropCell,
+  labelBandPx: number,
+): void {
+  // White backing for transparent PNG crops.
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(cell.cellX, cell.cellY, cell.cellW, cell.cellH);
+
+  // Label header band with clear `[N]` marker.
+  ctx.fillStyle = "#18181b";
+  ctx.fillRect(cell.cellX, cell.cellY, cell.cellW, labelBandPx);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText(
+    `[${cell.index}]`,
+    cell.cellX + 6,
+    cell.cellY + Math.floor(labelBandPx / 2),
+  );
+
+  // Crop image.
+  ctx.drawImage(
+    bitmap,
+    cell.srcX,
+    cell.srcY,
+    cell.srcW,
+    cell.srcH,
+    cell.dstX,
+    cell.dstY,
+    cell.dstW,
+    cell.dstH,
+  );
+
+  // Crisp 1px frame around cell.
+  ctx.strokeStyle = "#3f3f46";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(
+    cell.cellX + 0.5,
+    cell.cellY + 0.5,
+    cell.cellW - 1,
+    cell.cellH - 1,
+  );
+}
+
+async function renderSheetPlan(
+  plan: CropSheetPlan,
+  resolveBitmap: (cell: PlannedCropCell) => ImageBitmap,
+  labelBandPx: number,
+  quality: number,
+): Promise<RenderedCropSheet> {
+  const canvas = new OffscreenCanvas(plan.width, plan.height);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Could not acquire 2D canvas context for crop sheet");
+  }
+
+  // Clean neutral light background so borders and dark labels stay crisp.
+  ctx.fillStyle = "#f4f4f6";
+  ctx.fillRect(0, 0, plan.width, plan.height);
+
+  ctx.font = "bold 14px system-ui, sans-serif";
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+
+  for (const cell of plan.cells) {
+    drawCropCell(ctx, resolveBitmap(cell), cell, labelBandPx);
+  }
+
+  const sheetBlob = await canvas.convertToBlob({
+    type: "image/jpeg",
+    quality,
+  });
+  return { blob: sheetBlob, plan };
+}
+
 /**
  * Decode `blob` once and render numbered JPEG collage sheet(s) for `regions`.
  */
@@ -242,71 +390,57 @@ export async function renderCropSheets(
     bitmap = await createImageBitmap(blob);
     const plans = planCropSheets(bitmap.width, bitmap.height, regions, options);
     const out: RenderedCropSheet[] = [];
-
     for (const plan of plans) {
-      const canvas = new OffscreenCanvas(plan.width, plan.height);
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        throw new Error("Could not acquire 2D canvas context for crop sheet");
-      }
-
-      // Clean neutral light background so borders and dark labels stay crisp.
-      ctx.fillStyle = "#f4f4f6";
-      ctx.fillRect(0, 0, plan.width, plan.height);
-
-      ctx.font = "bold 14px system-ui, sans-serif";
-      ctx.textBaseline = "middle";
-      ctx.textAlign = "left";
-
-      for (const cell of plan.cells) {
-        // White backing for transparent PNG crops.
-        ctx.fillStyle = "#ffffff";
-        ctx.fillRect(cell.cellX, cell.cellY, cell.cellW, cell.cellH);
-
-        // Label header band with clear `[N]` marker.
-        ctx.fillStyle = "#18181b";
-        ctx.fillRect(cell.cellX, cell.cellY, cell.cellW, labelBandPx);
-        ctx.fillStyle = "#ffffff";
-        ctx.fillText(
-          `[${cell.index}]`,
-          cell.cellX + 6,
-          cell.cellY + Math.floor(labelBandPx / 2),
-        );
-
-        // Crop image.
-        ctx.drawImage(
-          bitmap,
-          cell.srcX,
-          cell.srcY,
-          cell.srcW,
-          cell.srcH,
-          cell.dstX,
-          cell.dstY,
-          cell.dstW,
-          cell.dstH,
-        );
-
-        // Crisp 1px frame around cell.
-        ctx.strokeStyle = "#3f3f46";
-        ctx.lineWidth = 1;
-        ctx.strokeRect(
-          cell.cellX + 0.5,
-          cell.cellY + 0.5,
-          cell.cellW - 1,
-          cell.cellH - 1,
-        );
-      }
-
-      const sheetBlob = await canvas.convertToBlob({
-        type: "image/jpeg",
-        quality,
-      });
-      out.push({ blob: sheetBlob, plan });
+      out.push(await renderSheetPlan(plan, () => bitmap!, labelBandPx, quality));
     }
-
     return out;
   } finally {
     bitmap?.close();
+  }
+}
+
+/**
+ * Decode multiple pages and render shared numbered JPEG collage sheet(s) across
+ * all pages (`[1]..[N]`). Always closes every decoded bitmap.
+ */
+export async function renderMultiPageCropSheets(
+  pages: readonly PageCropsBlobInput[],
+  options: CropPackOptions & { jpegQuality?: number } = {},
+): Promise<RenderedCropSheet[]> {
+  if (pages.length === 0 || pages.every((p) => p.regions.length === 0)) {
+    return [];
+  }
+  const quality = Math.min(1, Math.max(0, options.jpegQuality ?? 0.85));
+  const labelBandPx = Math.max(16, options.labelBandPx ?? DEFAULT_LABEL_BAND_PX);
+
+  const bitmaps: Array<ImageBitmap | undefined> = new Array(pages.length);
+  try {
+    const inputs: PageCropsInput[] = await Promise.all(
+      pages.map(async (p, idx) => {
+        if (p.regions.length === 0) {
+          return { imageW: 0, imageH: 0, regions: [] };
+        }
+        const bmp = await createImageBitmap(p.blob);
+        bitmaps[idx] = bmp;
+        return { imageW: bmp.width, imageH: bmp.height, regions: p.regions };
+      }),
+    );
+
+    const plans = planMultiPageCropSheets(inputs, options);
+    const out: RenderedCropSheet[] = [];
+    for (const plan of plans) {
+      out.push(
+        await renderSheetPlan(
+          plan,
+          (cell) => bitmaps[cell.pageIndex ?? 0]!,
+          labelBandPx,
+          quality,
+        ),
+      );
+    }
+    return out;
+  } finally {
+    for (const bmp of bitmaps) bmp?.close();
   }
 }
 

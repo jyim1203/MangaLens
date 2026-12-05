@@ -12,6 +12,8 @@ import {
   classifyBatchFailure,
   clampBatchSize,
   createBatchCollector,
+  hybridBatchSignature,
+  hybridBatchSize,
   planFlush,
   type BatchCollectorTimers,
   type BatchJob,
@@ -59,6 +61,30 @@ describe("batch — batchEligible (priority × pagesPerRequest)", () => {
     expect(batchEligible(BATCH_MIN_PRIORITY, 1)).toBe(false); // batching off
     expect(batchEligible(BATCH_MIN_PRIORITY, 2)).toBe(true);
     expect(batchEligible(BATCH_MIN_PRIORITY, 4)).toBe(true);
+  });
+});
+
+describe("batch — hybridBatchSize & hybridBatchSignature (Phase 12.2)", () => {
+  it("keeps visible/near (priority < 2) and vlm mode solo (1), while auto-batching priority >= 2 local-server jobs", () => {
+    expect(hybridBatchSize(0, "local-server", 1)).toBe(1);
+    expect(hybridBatchSize(1, "local-server", 4)).toBe(1);
+    expect(hybridBatchSize(BATCH_MIN_PRIORITY, "vlm", 1)).toBe(1);
+    expect(hybridBatchSize(BATCH_MIN_PRIORITY, "local-server", 1)).toBe(MAX_BATCH_SIZE);
+    expect(hybridBatchSize(BATCH_MIN_PRIORITY, "local-server", 2)).toBe(MAX_BATCH_SIZE);
+  });
+
+  it("separates signatures across detector models and detection modes", () => {
+    const a = hybridBatchSignature(ps(), {
+      ...prep,
+      detectionMode: "local-server",
+      detectorModel: "yolo-bubble",
+    });
+    const b = hybridBatchSignature(ps(), {
+      ...prep,
+      detectionMode: "local-server",
+      detectorModel: "comic-text-detector",
+    });
+    expect(a).not.toBe(b);
   });
 });
 

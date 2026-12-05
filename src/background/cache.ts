@@ -22,6 +22,7 @@ import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import { CACHE_VERSION } from "../shared/constants";
 import { createLogger } from "../shared/log";
 import type {
+  DetectedRegion,
   DetectionMode,
   DetectorModelId,
   PageTranslation,
@@ -47,6 +48,10 @@ export const CACHE_DB_NAME = `mangalens-cache-v${CACHE_VERSION}`;
 const CACHE_DB_NAME_RE = /^mangalens-cache-v\d+$/;
 /** The object store holding every cached page/tile translation. */
 export const CACHE_STORE = "translations";
+/** The object store holding cached local-detector bounding boxes (Phase 12.2). */
+export const DETECTIONS_STORE = "detections";
+/** Key-schema version for cached local detections. */
+export const DETECTION_CACHE_VERSION = 1;
 /** Tiny singleton store holding running aggregates (the byte total, item 6). */
 export const META_STORE = "meta";
 /** Key in {@link META_STORE} for the running sum of every record's `bytes`. */
@@ -96,6 +101,23 @@ export interface CacheRecord {
   lastAccess: number;
   /** Negative entries only: epoch ms after which the entry is stale. */
   expiresAt?: number;
+}
+
+/**
+ * One cached local-detector pass (`DetectedRegion[]`) for an image + detector
+ * model (Phase 12.2). Keyed independently of translation provider, model, or
+ * target language so switching providers/prompts reuses local detections for
+ * zero re-detection cost.
+ */
+export interface DetectionCacheRecord {
+  key: string;
+  imageHash: string;
+  detectorModel: DetectorModelId;
+  regions: DetectedRegion[];
+  bytes: number;
+  origin?: string;
+  createdAt: number;
+  lastAccess: number;
 }
 
 /** The typed result of a cache read, produced by {@link classifyCacheLookup}. */
@@ -194,6 +216,24 @@ export function estimatePageBytes(
   const body = page ? new TextEncoder().encode(JSON.stringify(page)).length : 0;
   const raw = rawPage ? new TextEncoder().encode(JSON.stringify(rawPage)).length : 0;
   return body + raw + RECORD_OVERHEAD_BYTES;
+}
+
+/**
+ * Compose the cache key for local-detector bounding boxes (keyed by original
+ * image digest + detector architecture + schema version, independent of VLM
+ * provider/language/prompt settings). Pure.
+ */
+export function buildDetectionCacheKey(
+  imageHash: string,
+  detectorModel: DetectorModelId,
+): string {
+  return `${imageHash}|${encodeURIComponent(detectorModel)}|d${DETECTION_CACHE_VERSION}`;
+}
+
+/** Estimate the serialized byte footprint of cached detection regions. Pure. */
+export function estimateDetectionsBytes(regions: readonly DetectedRegion[]): number {
+  const body = new TextEncoder().encode(JSON.stringify(regions)).length;
+  return body + RECORD_OVERHEAD_BYTES;
 }
 
 /**
@@ -324,6 +364,11 @@ interface CacheDb extends DBSchema {
     value: CacheRecord;
     indexes: { origin: string; lastAccess: number };
   };
+  [DETECTIONS_STORE]: {
+    key: string;
+    value: DetectionCacheRecord;
+    indexes: { origin: string; lastAccess: number };
+  };
   [META_STORE]: {
     key: string;
     value: number;
@@ -363,14 +408,21 @@ async function sweepOldCacheDatabases(): Promise<void> {
  */
 function getDb(): Promise<IDBPDatabase<CacheDb>> {
   if (!dbPromise) {
-    const opening = openDB<CacheDb>(CACHE_DB_NAME, 1, {
-      upgrade(db) {
-        const store = db.createObjectStore(CACHE_STORE, { keyPath: "key" });
-        // Index origin for O(site) per-site clear; lastAccess for eviction scans.
-        store.createIndex("origin", "origin");
-        store.createIndex("lastAccess", "lastAccess");
-        // Out-of-line keyed meta store (the byte total lives under TOTAL_BYTES_KEY).
-        db.createObjectStore(META_STORE);
+    const opening = openDB<CacheDb>(CACHE_DB_NAME, 2, {
+      upgrade(db, oldVersion) {
+        if (oldVersion < 1) {
+          const store = db.createObjectStore(CACHE_STORE, { keyPath: "key" });
+          // Index origin for O(site) per-site clear; lastAccess for eviction scans.
+          store.createIndex("origin", "origin");
+          store.createIndex("lastAccess", "lastAccess");
+          // Out-of-line keyed meta store (the byte total lives under TOTAL_BYTES_KEY).
+          db.createObjectStore(META_STORE);
+        }
+        if (oldVersion < 2 && !db.objectStoreNames.contains(DETECTIONS_STORE)) {
+          const detStore = db.createObjectStore(DETECTIONS_STORE, { keyPath: "key" });
+          detStore.createIndex("origin", "origin");
+          detStore.createIndex("lastAccess", "lastAccess");
+        }
       },
     });
     dbPromise = opening;
@@ -479,29 +531,83 @@ export async function cacheStorePage(
       lastAccess: now,
     };
     const db = await getDb();
-    await putRecordTrackingTotal(db, record);
+    await putRecordTrackingTotal(db, CACHE_STORE, record);
     await evictToCap(capBytes);
   } catch (err) {
     log.warn("cacheStorePage failed", err);
   }
 }
 
-/**
- * Put a record and update the running byte total in one transaction, accounting
- * for the bytes of any record it overwrites so the total stays exact (item 6).
- */
-async function putRecordTrackingTotal(
+async function putRecordTrackingTotal<
+  S extends typeof CACHE_STORE | typeof DETECTIONS_STORE,
+>(
   db: IDBPDatabase<CacheDb>,
-  record: CacheRecord,
+  storeName: S,
+  record: S extends typeof CACHE_STORE ? CacheRecord : DetectionCacheRecord,
 ): Promise<void> {
-  const tx = db.transaction([CACHE_STORE, META_STORE], "readwrite");
-  const store = tx.objectStore(CACHE_STORE);
+  const tx = db.transaction([storeName, META_STORE], "readwrite");
+  const store = tx.objectStore(storeName);
   const existing = await store.get(record.key);
   await store.put(record);
   const meta = tx.objectStore(META_STORE);
   const prev = (await meta.get(TOTAL_BYTES_KEY)) ?? 0;
   await meta.put(totalAfterPut(prev, existing?.bytes ?? 0, record.bytes), TOTAL_BYTES_KEY);
   await tx.done;
+}
+
+/**
+ * Look up cached local-detector regions by composite detection key. Fail-soft
+ * to `undefined` on any IndexedDB fault; bumps `lastAccess` on hit.
+ */
+export async function detectionCacheLookup(
+  key: string,
+  now: number = Date.now(),
+): Promise<DetectedRegion[] | undefined> {
+  try {
+    const db = await getDb();
+    const record = await db.get(DETECTIONS_STORE, key);
+    if (!record) return undefined;
+    void db
+      .put(DETECTIONS_STORE, { ...record, lastAccess: now })
+      .catch((err) => log.debug("detection lastAccess bump failed", err));
+    return record.regions;
+  } catch (err) {
+    log.warn("detectionCacheLookup failed, treating as miss", err);
+    return undefined;
+  }
+}
+
+/**
+ * Store local-detector regions for `(imageHash, detectorModel)` and evict down
+ * to `capBytes` if needed. Fail-soft.
+ */
+export async function detectionCacheStore(
+  key: string,
+  imageHash: string,
+  detectorModel: DetectorModelId,
+  regions: readonly DetectedRegion[],
+  capBytes: number,
+  origin?: string,
+): Promise<void> {
+  try {
+    const now = Date.now();
+    const copy = [...regions];
+    const record: DetectionCacheRecord = {
+      key,
+      imageHash,
+      detectorModel,
+      regions: copy,
+      bytes: estimateDetectionsBytes(copy),
+      origin,
+      createdAt: now,
+      lastAccess: now,
+    };
+    const db = await getDb();
+    await putRecordTrackingTotal(db, DETECTIONS_STORE, record);
+    await evictToCap(capBytes);
+  } catch (err) {
+    log.warn("detectionCacheStore failed", err);
+  }
 }
 
 /**
@@ -538,7 +644,7 @@ export async function cacheStoreNegative(
       expiresAt: now + NEGATIVE_TTL_MS,
     };
     const db = await getDb();
-    await putRecordTrackingTotal(db, record);
+    await putRecordTrackingTotal(db, CACHE_STORE, record);
   } catch (err) {
     log.warn("cacheStoreNegative failed", err);
   }
@@ -560,7 +666,7 @@ export async function evictToCap(capBytes: number): Promise<void> {
     // O(1) common case — no scan, and no readwrite lock taken while under cap.
     if ((await readTotalBytes(db)) <= capBytes) return;
 
-    const tx = db.transaction([CACHE_STORE, META_STORE], "readwrite");
+    const tx = db.transaction([CACHE_STORE, DETECTIONS_STORE, META_STORE], "readwrite");
     // WHY re-read inside the tx: the pre-check above ran in its own transaction,
     // so a concurrent put/delete (stores are fire-and-forget at concurrency 6)
     // could land between it and this one; the absolute total written back below
@@ -568,14 +674,18 @@ export async function evictToCap(capBytes: number): Promise<void> {
     // read + cursor walk + write-back atomic against the other total-tracking txs.
     let total: number =
       (await tx.objectStore(META_STORE).get(TOTAL_BYTES_KEY)) ?? 0;
-    // Ascending lastAccess = least-recently-accessed first.
-    let cursor = await tx.objectStore(CACHE_STORE).index("lastAccess").openCursor();
+    // Ascending lastAccess = least-recently-accessed first (evict translations
+    // first, then detection boxes if still over cap).
     let evicted = 0;
-    while (cursor && total > capBytes) {
-      total -= cursor.value.bytes;
-      await cursor.delete();
-      evicted++;
-      cursor = await cursor.continue();
+    for (const storeName of [CACHE_STORE, DETECTIONS_STORE] as const) {
+      let cursor = await tx.objectStore(storeName).index("lastAccess").openCursor();
+      while (cursor && total > capBytes) {
+        total -= cursor.value.bytes;
+        await cursor.delete();
+        evicted++;
+        cursor = await cursor.continue();
+      }
+      if (total <= capBytes) break;
     }
     await tx.objectStore(META_STORE).put(Math.max(0, total), TOTAL_BYTES_KEY);
     await tx.done;
@@ -597,13 +707,21 @@ export async function evictToCap(capBytes: number): Promise<void> {
 export async function clearCacheForSite(hostname: string): Promise<number> {
   try {
     const db = await getDb();
-    const records = await db.getAllFromIndex(CACHE_STORE, "origin", hostname);
-    if (!records.length) return 0;
-    const tx = db.transaction([CACHE_STORE, META_STORE], "readwrite");
+    const [records, detRecords] = await Promise.all([
+      db.getAllFromIndex(CACHE_STORE, "origin", hostname),
+      db.getAllFromIndex(DETECTIONS_STORE, "origin", hostname),
+    ]);
+    if (!records.length && !detRecords.length) return 0;
+    const tx = db.transaction([CACHE_STORE, DETECTIONS_STORE, META_STORE], "readwrite");
     const store = tx.objectStore(CACHE_STORE);
+    const detStore = tx.objectStore(DETECTIONS_STORE);
     let removed = 0;
     for (const record of records) {
       await store.delete(record.key);
+      removed += record.bytes;
+    }
+    for (const record of detRecords) {
+      await detStore.delete(record.key);
       removed += record.bytes;
     }
     const meta = tx.objectStore(META_STORE);
@@ -670,8 +788,9 @@ export async function countCacheForOrigin(hostname: string): Promise<number> {
 export async function clearAllCache(): Promise<void> {
   try {
     const db = await getDb();
-    const tx = db.transaction([CACHE_STORE, META_STORE], "readwrite");
+    const tx = db.transaction([CACHE_STORE, DETECTIONS_STORE, META_STORE], "readwrite");
     await tx.objectStore(CACHE_STORE).clear();
+    await tx.objectStore(DETECTIONS_STORE).clear();
     await tx.objectStore(META_STORE).put(0, TOTAL_BYTES_KEY);
     await tx.done;
   } catch (err) {

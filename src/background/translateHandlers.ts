@@ -43,16 +43,24 @@ import type {
 import type browser from "webextension-polyfill";
 import {
   buildCacheKey,
+  buildDetectionCacheKey,
   cacheLookup,
   cacheStoreNegative,
   cacheStorePage,
   classifyResnap,
   countCacheForOrigin,
+  detectionCacheLookup,
+  detectionCacheStore,
   shouldNegativeCache,
 } from "./cache";
 import { snapPageRegions, SNAP_VERSION } from "./bubbleSnap";
 import { coalesce } from "./coalesce";
-import { renderContextThumbnail, renderCropSheets } from "./cropPacker";
+import {
+  renderContextThumbnail,
+  renderCropSheets,
+  renderMultiPageCropSheets,
+  type CropSheetPlan,
+} from "./cropPacker";
 import {
   DetectorError,
   DetectorUnavailableError,
@@ -87,6 +95,8 @@ import {
   classifyBatchFailure,
   clampBatchSize,
   createBatchCollector,
+  hybridBatchSignature,
+  hybridBatchSize,
   type BatchCollector,
   type BatchJob,
 } from "./batch";
@@ -165,6 +175,7 @@ interface BatchMemberPayload {
   cacheKey: string;
   pageHash: string;
   blob: Blob;
+  origin?: string;
   settings: Settings;
   providerSettings: ProviderSettings;
   signal: AbortSignal;
@@ -194,6 +205,7 @@ interface TranslateOutcome extends SnapPair {
  * {@link executeBatchGroup}.
  */
 let batchCollector: BatchCollector<BatchMemberPayload, SnapPair> | undefined;
+let hybridBatchCollector: BatchCollector<BatchMemberPayload, SnapPair> | undefined;
 
 /** Get/create the shared batch collector. */
 function getBatchCollector(): BatchCollector<BatchMemberPayload, SnapPair> {
@@ -206,9 +218,21 @@ function getBatchCollector(): BatchCollector<BatchMemberPayload, SnapPair> {
   return batchCollector;
 }
 
-/** Reset the shared batch collector — test seam only; no production caller. */
+/** Get/create the shared hybrid crop-batch collector (Phase 12.2). */
+function getHybridBatchCollector(): BatchCollector<BatchMemberPayload, SnapPair> {
+  if (!hybridBatchCollector) {
+    hybridBatchCollector = createBatchCollector<BatchMemberPayload, SnapPair>({
+      lingerMs: BATCH_LINGER_MS,
+      runGroup: (jobs) => executeHybridBatchGroup(jobs),
+    });
+  }
+  return hybridBatchCollector;
+}
+
+/** Reset the shared batch collectors — test seam only; no production caller. */
 export function resetBatchCollectorForTest(): void {
   batchCollector = undefined;
+  hybridBatchCollector = undefined;
 }
 
 /**
@@ -287,7 +311,12 @@ function bufferPendingReprioritize(requestId: string, priority: number): void {
 function applyReprioritize(cacheKey: string, priority: number): void {
   const pulled = batchCollector?.remove((p) => p.cacheKey === cacheKey);
   if (pulled) {
-    runPulledMemberSolo(pulled, priority);
+    runPulledMemberSolo(pulled, priority, false);
+    return;
+  }
+  const pulledHybrid = hybridBatchCollector?.remove((p) => p.cacheKey === cacheKey);
+  if (pulledHybrid) {
+    runPulledMemberSolo(pulledHybrid, priority, true);
     return;
   }
   queuedHandles.get(cacheKey)?.setPriority(priority);
@@ -569,6 +598,60 @@ async function translateTiles(
   return { page: snapped, rawPage: merged, providerCalls: prepared.tiles.length };
 }
 
+function toTranslatedRegion(
+  det: DetectedRegion,
+  item: CropItemTranslation,
+): TranslatedRegion {
+  return {
+    bbox: det.bbox,
+    ...(det.shape ? { shape: det.shape } : {}),
+    original: item.original,
+    translated: item.translated,
+    isSfx: item.isSfx,
+    kind: item.kind ?? det.kind,
+    ...(det.confidence !== undefined ? { confidence: det.confidence } : {}),
+  };
+}
+
+function collectCropItemsByIndex(
+  cropResults: readonly CropSheetResult[],
+): Map<number, CropItemTranslation> {
+  const byIndex = new Map<number, CropItemTranslation>();
+  for (const sheet of cropResults) {
+    for (const [idx, item] of sheet.items) {
+      if (!byIndex.has(idx)) byIndex.set(idx, item);
+    }
+  }
+  return byIndex;
+}
+
+function resolveCropSourceLang(cropResults: readonly CropSheetResult[]): string {
+  return (
+    cropResults.find((r) => r.sourceLang && r.sourceLang !== "und")?.sourceLang ??
+    cropResults[0]?.sourceLang ??
+    "und"
+  );
+}
+
+function makeEmptyPageTranslation(
+  imageHash: string,
+  meta: {
+    targetLang: string;
+    model: string;
+    provider: ProviderSettings["provider"];
+  },
+): PageTranslation {
+  return {
+    imageHash,
+    sourceLang: "und",
+    targetLang: meta.targetLang,
+    regions: [],
+    model: meta.model,
+    provider: meta.provider,
+    createdAt: Date.now(),
+  };
+}
+
 /**
  * Pure assembly step for Phase 12A hybrid detection: combine the local
  * detector's normalized regions with the VLM's crop-sheet translations.
@@ -584,37 +667,16 @@ export function assembleHybridPage(
     provider: ProviderSettings["provider"];
   },
 ): PageTranslation {
-  const byIndex = new Map<number, CropItemTranslation>();
-  for (const sheet of cropResults) {
-    for (const [idx, item] of sheet.items) {
-      if (!byIndex.has(idx)) byIndex.set(idx, item);
-    }
-  }
-
+  const byIndex = collectCropItemsByIndex(cropResults);
   const regions: TranslatedRegion[] = [];
   for (let i = 0; i < detections.length; i++) {
-    const det = detections[i]!;
     const item = byIndex.get(i + 1);
-    if (!item) continue;
-    regions.push({
-      bbox: det.bbox,
-      ...(det.shape ? { shape: det.shape } : {}),
-      original: item.original,
-      translated: item.translated,
-      isSfx: item.isSfx,
-      kind: item.kind ?? det.kind,
-      ...(det.confidence !== undefined ? { confidence: det.confidence } : {}),
-    });
+    if (item) regions.push(toTranslatedRegion(detections[i]!, item));
   }
-
-  const sourceLang =
-    cropResults.find((r) => r.sourceLang && r.sourceLang !== "und")?.sourceLang ??
-    cropResults[0]?.sourceLang ??
-    "und";
 
   return {
     imageHash: meta.imageHash,
-    sourceLang,
+    sourceLang: resolveCropSourceLang(cropResults),
     targetLang: meta.targetLang,
     regions: dedupeIdentical(regions),
     model: meta.model,
@@ -626,41 +688,81 @@ export function assembleHybridPage(
 }
 
 /**
- * Phase 12A hybrid pipeline: local detector → crop packer → VLM crop-sheet
- * translation → snap/fill polish. Falls back to {@link translatePrepared} on
- * {@link DetectorUnavailableError} when `settings.detectorFallbackToVlm` is on.
+ * Pure assembly step for cross-page hybrid crop batching (Phase 12.2): demuxes
+ * numbered crop-sheet translations (`[1]..[N]`) back to each originating page
+ * using the `pageIndex` + `regionIndex` recorded on every {@link CropSheetPlan}
+ * cell. Returns one {@link PageTranslation} per entry in `pages`.
  */
-async function translateHybridPrepared(
+export function assembleHybridBatchPages(
+  pages: ReadonlyArray<{
+    imageHash: string;
+    detections: readonly DetectedRegion[];
+  }>,
+  plans: readonly CropSheetPlan[],
+  cropResults: readonly CropSheetResult[],
+  meta: {
+    targetLang: string;
+    model: string;
+    provider: ProviderSettings["provider"];
+  },
+): PageTranslation[] {
+  const byIndex = collectCropItemsByIndex(cropResults);
+  const perPage: TranslatedRegion[][] = pages.map(() => []);
+
+  for (const plan of plans) {
+    for (const cell of plan.cells) {
+      const pageIdx = cell.pageIndex ?? 0;
+      const page = pages[pageIdx];
+      if (!page) continue;
+      const det = page.detections[cell.regionIndex];
+      const item = byIndex.get(cell.index);
+      if (!det || !item) continue;
+      perPage[pageIdx]!.push(toTranslatedRegion(det, item));
+    }
+  }
+
+  const sourceLang = resolveCropSourceLang(cropResults);
+  const now = Date.now();
+  return pages.map((page, i) => ({
+    imageHash: page.imageHash,
+    sourceLang,
+    targetLang: meta.targetLang,
+    regions: dedupeIdentical(perPage[i]!),
+    model: meta.model,
+    provider: meta.provider,
+    createdAt: now,
+  }));
+}
+
+/**
+ * Detect bubbles/text on one page, consulting the persistent local detection
+ * cache (`imageHash + detectorModel`) first so provider switches, retries, and
+ * cross-page batching reuse local detections at zero detector cost.
+ */
+async function detectPageRegions(
   blob: Blob,
   pageHash: string,
   settings: Settings,
-  providerSettings: ProviderSettings,
   signal: AbortSignal,
-): Promise<TranslateOutcome> {
-  if (settings.detectionMode === "browser-onnx") {
-    const err = new DetectorUnavailableError(
-      "In-browser ONNX detection is planned for Phase B and not yet available",
-    );
-    if (settings.detectorFallbackToVlm) {
-      log.warn("browser-onnx not yet available; falling back to VLM single-shot");
-      return translatePrepared(blob, pageHash, settings, providerSettings, signal);
-    }
-    throw err;
-  }
+  origin?: string,
+): Promise<DetectedRegion[]> {
+  const detKey = buildDetectionCacheKey(pageHash, settings.detectorModel);
+  let detections = await detectionCacheLookup(detKey);
 
-  const detector = new LocalServerDetector(settings.detectorEndpoint, {
-    readingDirection: settings.readingDirection,
-  });
+  if (detections) {
+    log.debug(`detection cache hit (${settings.detectorModel}) for ${pageHash.slice(0, 8)}`);
+    detections = sortDetections(detections, settings.readingDirection);
+  } else {
+    const detector = new LocalServerDetector(settings.detectorEndpoint, {
+      readingDirection: settings.readingDirection,
+    });
+    // Use prepareImage only to detect/slice long webtoon strips; normal pages go
+    // to the local detector at full native resolution for sharp bubble outlines.
+    const prepared = await prepareImage(blob, {
+      maxEdgePx: settings.maxImageEdgePx,
+      jpegQuality: Math.max(0.85, settings.jpegQuality),
+    });
 
-  // Use prepareImage only to detect/slice long webtoon strips; normal pages go
-  // to the local detector at full native resolution for sharp bubble outlines.
-  const prepared = await prepareImage(blob, {
-    maxEdgePx: settings.maxImageEdgePx,
-    jpegQuality: Math.max(0.85, settings.jpegQuality),
-  });
-
-  let detections: DetectedRegion[];
-  try {
     if (!prepared.tiled || prepared.tiles.length <= 1) {
       detections = await detector.detect(blob, settings.detectorModel, signal);
     } else {
@@ -679,12 +781,17 @@ async function translateHybridPrepared(
         settings.readingDirection,
       );
     }
-  } catch (err) {
-    if (err instanceof DetectorUnavailableError && settings.detectorFallbackToVlm) {
-      log.warn("local detector unavailable — falling back to VLM single-shot", err);
-      return translatePrepared(blob, pageHash, settings, providerSettings, signal);
-    }
-    throw err;
+
+    // Store raw un-padded merged detections so reading-order or padding tweaks
+    // replay locally without re-running ONNX.
+    void detectionCacheStore(
+      detKey,
+      pageHash,
+      settings.detectorModel,
+      detections,
+      cacheCapBytes(settings),
+      origin,
+    );
   }
 
   if (settings.detectorModel === "comic-text-detector") {
@@ -693,18 +800,26 @@ async function translateHybridPrepared(
     // cover outer letters without colliding with adjacent lobes.
     detections = padTightDetections(detections);
   }
+  return detections;
+}
 
+/** Translate ONE page's already-detected regions via packed crop sheets + VLM. */
+async function translateHybridFromDetections(
+  blob: Blob,
+  pageHash: string,
+  detections: readonly DetectedRegion[],
+  settings: Settings,
+  providerSettings: ProviderSettings,
+  signal: AbortSignal,
+  usageTag = "hybrid",
+): Promise<TranslateOutcome> {
   const model = resolveEffectiveModel(providerSettings);
   if (detections.length === 0) {
-    const empty: PageTranslation = {
-      imageHash: pageHash,
-      sourceLang: "und",
+    const empty = makeEmptyPageTranslation(pageHash, {
       targetLang: providerSettings.targetLang,
-      regions: [],
       model,
       provider: providerSettings.provider,
-      createdAt: Date.now(),
-    };
+    });
     return { page: empty, rawPage: empty, providerCalls: 0 };
   }
 
@@ -745,11 +860,57 @@ async function translateHybridPrepared(
     model,
     provider: providerSettings.provider,
   });
-  const snapped = await snapPageRegions(blob, merged, undefined, "hybrid");
+  const snapped = await snapPageRegions(blob, merged, undefined, usageTag);
   log.debug(
     `hybrid translated: ${snapped.regions.length}/${detections.length} regions across ${sheets.length} sheet(s)`,
   );
   return { page: snapped, rawPage: merged, providerCalls: sheets.length };
+}
+
+/**
+ * Phase 12A/12.2 hybrid pipeline: cache-first local detection → crop packer →
+ * VLM crop-sheet translation → feathered fill polish. Falls back to
+ * {@link translatePrepared} on {@link DetectorUnavailableError} when
+ * `settings.detectorFallbackToVlm` is on.
+ */
+async function translateHybridPrepared(
+  blob: Blob,
+  pageHash: string,
+  settings: Settings,
+  providerSettings: ProviderSettings,
+  signal: AbortSignal,
+  origin?: string,
+): Promise<TranslateOutcome> {
+  if (settings.detectionMode === "browser-onnx") {
+    const err = new DetectorUnavailableError(
+      "In-browser ONNX detection is planned for Phase B and not yet available",
+    );
+    if (settings.detectorFallbackToVlm) {
+      log.warn("browser-onnx not yet available; falling back to VLM single-shot");
+      return translatePrepared(blob, pageHash, settings, providerSettings, signal);
+    }
+    throw err;
+  }
+
+  let detections: DetectedRegion[];
+  try {
+    detections = await detectPageRegions(blob, pageHash, settings, signal, origin);
+  } catch (err) {
+    if (err instanceof DetectorUnavailableError && settings.detectorFallbackToVlm) {
+      log.warn("local detector unavailable — falling back to VLM single-shot", err);
+      return translatePrepared(blob, pageHash, settings, providerSettings, signal);
+    }
+    throw err;
+  }
+
+  return translateHybridFromDetections(
+    blob,
+    pageHash,
+    detections,
+    settings,
+    providerSettings,
+    signal,
+  );
 }
 
 // --- Multi-page batch execution (F12, PROMPTS §4.2) -------------------------
@@ -768,33 +929,31 @@ interface PreppedSingle {
  * Never throws: it settles every member's promise itself. The `.catch` handles
  * only a queue-level PRE-RUN abort (the task never ran → members unsettled).
  */
-function executeBatchGroup(jobs: BatchJob<BatchMemberPayload, SnapPair>[]): void {
+function scheduleBatchQueueGroup(
+  jobs: BatchJob<BatchMemberPayload, SnapPair>[],
+  runTask: (
+    jobs: BatchJob<BatchMemberPayload, SnapPair>[],
+    settings: Settings,
+    providerSettings: ProviderSettings,
+    signal: AbortSignal,
+  ) => Promise<void>,
+): void {
   if (jobs.length === 0) return;
-  // Members share settings by signature construction — use the first for the
-  // group's concurrency, prep dims, and provider.
   const settings = jobs[0]!.payload.settings;
   const providerSettings = jobs[0]!.payload.providerSettings;
 
-  // Combined abort: the batch aborts only when EVERY member has aborted. A single
-  // member aborting stays in the batch — its result is nearly free and still
-  // cached (same semantics as a coalesce follower). SharedAbort refcounts this.
   const shared = createSharedAbort();
   const stops = jobs.map((j) => shared.addWaiter(j.payload.signal));
 
   const queue = getTranslationQueue(settings.concurrency);
   const handle = queue.addJob(
-    (qSignal) => runBatchGroupTask(jobs, settings, providerSettings, qSignal),
+    (qSignal) => runTask(jobs, settings, providerSettings, qSignal),
     BATCH_MIN_PRIORITY,
     shared.signal,
   );
-  // Register the ONE batch handle under every member's cacheKey so a
-  // reprioritizeTranslation for any member lifts the whole batch (§2, accepted).
   for (const j of jobs) queuedHandles.set(j.payload.cacheKey, handle);
   handle.promise
     .catch((err: unknown) => {
-      // Queue-level pre-run abort: the task never ran, so no member was settled —
-      // reject them all. (A member the task already settled is a fixed promise;
-      // this reject is then a no-op.)
       for (const j of jobs) j.reject(err);
     })
     .finally(() => {
@@ -808,22 +967,33 @@ function executeBatchGroup(jobs: BatchJob<BatchMemberPayload, SnapPair>[]): void
     });
 }
 
+function executeBatchGroup(jobs: BatchJob<BatchMemberPayload, SnapPair>[]): void {
+  scheduleBatchQueueGroup(jobs, runBatchGroupTask);
+}
+
+function executeHybridBatchGroup(jobs: BatchJob<BatchMemberPayload, SnapPair>[]): void {
+  scheduleBatchQueueGroup(jobs, runHybridBatchGroupTask);
+}
+
 /**
- * Run a member PULLED out of the batch collector (§2 re-prioritization) SOLO at
- * the new priority — don't drag its batch-mates up. Records its own usage (the
- * batch task won't) and settles the member's original promise, so its
- * {@link runTranslateMiss} caller caches it exactly as if it had never batched.
+ * Run a member PULLED out of a batch collector (§2 re-prioritization) SOLO at
+ * the new priority — don't drag its batch-mates up. Records its own usage and
+ * settles the member's original promise.
  */
 function runPulledMemberSolo(
   job: BatchJob<BatchMemberPayload, SnapPair>,
   priority: number,
+  hybrid: boolean,
 ): void {
-  const { blob, pageHash, settings, providerSettings, signal, onStarted, cacheKey } = job.payload;
+  const { blob, pageHash, origin, settings, providerSettings, signal, onStarted, cacheKey } =
+    job.payload;
   const queue = getTranslationQueue(settings.concurrency);
   const handle = queue.addJob(
     (qSignal) => {
       onStarted?.();
-      return translatePrepared(blob, pageHash, settings, providerSettings, qSignal);
+      return hybrid
+        ? translateHybridPrepared(blob, pageHash, settings, providerSettings, qSignal, origin)
+        : translatePrepared(blob, pageHash, settings, providerSettings, qSignal);
     },
     priority,
     signal,
@@ -1000,12 +1170,225 @@ async function runBatchSingles(
   });
 }
 
-/** Sum a token field across batch pages (undefined → 0) for the one batch usage event. */
+/** Sum a token field across token-bearing pages/sheets (undefined → 0). */
 function sumTokens(
-  pages: readonly PageTranslation[],
+  items: ReadonlyArray<{ tokensIn?: number; tokensOut?: number }>,
   field: "tokensIn" | "tokensOut",
 ): number {
-  return pages.reduce((sum, p) => sum + (p[field] ?? 0), 0);
+  return items.reduce((sum, p) => sum + (p[field] ?? 0), 0);
+}
+
+/** Translate ONE already-detected hybrid batch member solo and settle it. */
+async function translateHybridSoloFromDetections(
+  job: BatchJob<BatchMemberPayload, SnapPair>,
+  detections: readonly DetectedRegion[],
+  signal: AbortSignal,
+): Promise<void> {
+  try {
+    const out = await translateHybridFromDetections(
+      job.payload.blob,
+      job.payload.pageHash,
+      detections,
+      job.payload.settings,
+      job.payload.providerSettings,
+      signal,
+    );
+    if (out.providerCalls > 0) {
+      void recordUsage(usageFromPage(out.page, out.providerCalls));
+    }
+    job.resolve({ page: out.page, rawPage: out.rawPage });
+  } catch (err) {
+    job.reject(err);
+  }
+}
+
+/**
+ * Cross-page hybrid batch task (Phase 12.2): run cache-first local detection
+ * per member, pack all detected crops from all non-empty members into shared
+ * collage sheet(s), send ONE VLM request per sheet, and demux translations back
+ * to each member page.
+ */
+async function runHybridBatchGroupTask(
+  jobs: BatchJob<BatchMemberPayload, SnapPair>[],
+  settings: Settings,
+  providerSettings: ProviderSettings,
+  signal: AbortSignal,
+): Promise<void> {
+  for (const j of jobs) j.payload.onStarted?.();
+
+  const detResults = await Promise.all(
+    jobs.map((j) =>
+      detectPageRegions(
+        j.payload.blob,
+        j.payload.pageHash,
+        settings,
+        signal,
+        j.payload.origin,
+      ).then(
+        (detections) => ({ ok: true as const, detections }),
+        (err: unknown) => ({ ok: false as const, err }),
+      ),
+    ),
+  );
+
+  const model = resolveEffectiveModel(providerSettings);
+  const ready: Array<{
+    job: BatchJob<BatchMemberPayload, SnapPair>;
+    detections: DetectedRegion[];
+  }> = [];
+  const fallbackWork: Promise<void>[] = [];
+
+  jobs.forEach((job, i) => {
+    const res = detResults[i]!;
+    if (!res.ok) {
+      if (res.err instanceof DetectorUnavailableError && settings.detectorFallbackToVlm) {
+        log.warn("local detector unavailable in batch — diverting member to VLM", res.err);
+        fallbackWork.push(
+          translatePrepared(
+            job.payload.blob,
+            job.payload.pageHash,
+            settings,
+            providerSettings,
+            signal,
+          ).then(
+            (out) => {
+              void recordUsage(usageFromPage(out.page, out.providerCalls));
+              job.resolve({ page: out.page, rawPage: out.rawPage });
+            },
+            (err: unknown) => job.reject(err),
+          ),
+        );
+      } else {
+        job.reject(res.err);
+      }
+      return;
+    }
+
+    if (res.detections.length === 0) {
+      const empty = makeEmptyPageTranslation(job.payload.pageHash, {
+        targetLang: providerSettings.targetLang,
+        model,
+        provider: providerSettings.provider,
+      });
+      job.resolve({ page: empty, rawPage: empty });
+      return;
+    }
+    ready.push({ job, detections: res.detections });
+  });
+
+  if (ready.length === 1) {
+    fallbackWork.push(
+      translateHybridSoloFromDetections(ready[0]!.job, ready[0]!.detections, signal),
+    );
+    await Promise.all(fallbackWork);
+    return;
+  }
+
+  if (ready.length > 1) {
+    fallbackWork.push(runHybridBatchReady(ready, settings, providerSettings, model, signal));
+  }
+  await Promise.all(fallbackWork);
+}
+
+async function runHybridBatchReady(
+  ready: Array<{
+    job: BatchJob<BatchMemberPayload, SnapPair>;
+    detections: DetectedRegion[];
+  }>,
+  settings: Settings,
+  providerSettings: ProviderSettings,
+  model: string,
+  signal: AbortSignal,
+): Promise<void> {
+  let sheets;
+  try {
+    sheets = await renderMultiPageCropSheets(
+      ready.map((r) => ({ blob: r.job.payload.blob, regions: r.detections })),
+      { jpegQuality: Math.max(0.85, settings.jpegQuality) },
+    );
+  } catch (err) {
+    for (const r of ready) r.job.reject(err);
+    return;
+  }
+
+  if (signal.aborted) {
+    const abortErr = new ProviderError("aborted", "Request aborted", {
+      provider: providerSettings.provider,
+    });
+    for (const r of ready) r.job.reject(abortErr);
+    return;
+  }
+
+  const provider = createProvider(providerSettings);
+  const gate = getRateGate();
+  let cropResults: CropSheetResult[];
+  try {
+    cropResults = await Promise.all(
+      sheets.map((sheet) =>
+        callWithRateGate(gate, signal, () =>
+          provider.translateCrops(
+            {
+              sheetBlob: sheet.blob,
+              indices: sheet.plan.cells.map((c) => c.index),
+            },
+            providerSettings,
+            signal,
+          ),
+        ),
+      ),
+    );
+  } catch (err) {
+    if (classifyBatchFailure(err) === "split") {
+      await Promise.all(
+        ready.map((r) => translateHybridSoloFromDetections(r.job, r.detections, signal)),
+      );
+    } else {
+      for (const r of ready) r.job.reject(err);
+    }
+    return;
+  }
+
+  const rawPages = assembleHybridBatchPages(
+    ready.map((r) => ({
+      imageHash: r.job.payload.pageHash,
+      detections: r.detections,
+    })),
+    sheets.map((s) => s.plan),
+    cropResults,
+    {
+      targetLang: providerSettings.targetLang,
+      model,
+      provider: providerSettings.provider,
+    },
+  );
+
+  await Promise.all(
+    rawPages.map(async (rawPage, i) => {
+      const r = ready[i]!;
+      try {
+        const snapped = await snapPageRegions(
+          r.job.payload.blob,
+          rawPage,
+          undefined,
+          `hybrid-batch:${ready.length}`,
+        );
+        r.job.resolve({ page: snapped, rawPage });
+      } catch (err) {
+        r.job.reject(err);
+      }
+    }),
+  );
+
+  log.debug(
+    `hybrid batch translated ${ready.length} pages across ${sheets.length} sheet(s)`,
+  );
+  void recordUsage({
+    provider: providerSettings.provider,
+    model,
+    tokensIn: sumTokens(cropResults, "tokensIn"),
+    tokensOut: sumTokens(cropResults, "tokensOut"),
+    images: sheets.length,
+  });
 }
 
 /**
@@ -1263,7 +1646,30 @@ async function runTranslateMiss(
           jpegQuality: settings.jpegQuality,
         }),
         clampBatchSize(settings.pagesPerRequest),
-        { cacheKey, pageHash, blob, settings, providerSettings, signal, onStarted },
+        { cacheKey, pageHash, blob, origin, settings, providerSettings, signal, onStarted },
+      );
+      page = out.page;
+      rawPage = out.rawPage;
+    } else if (
+      hybridBatchSize(priority, settings.detectionMode, settings.pagesPerRequest) >= 2
+    ) {
+      // Cross-page hybrid crop batching (Phase 12.2): group priority-2 misses,
+      // detect locally (cache-first), and pack crops from all pages into shared
+      // collage sheet(s) in one VLM call per sheet.
+      const hybridLimit = hybridBatchSize(
+        priority,
+        settings.detectionMode,
+        settings.pagesPerRequest,
+      );
+      const out = await getHybridBatchCollector().submit(
+        hybridBatchSignature(providerSettings, {
+          maxEdgePx: settings.maxImageEdgePx,
+          jpegQuality: settings.jpegQuality,
+          detectionMode: settings.detectionMode,
+          detectorModel: settings.detectorModel,
+        }),
+        hybridLimit,
+        { cacheKey, pageHash, blob, origin, settings, providerSettings, signal, onStarted },
       );
       page = out.page;
       rawPage = out.rawPage;
@@ -1277,7 +1683,14 @@ async function runTranslateMiss(
           onStarted?.();
           return settings.detectionMode === "vlm"
             ? translatePrepared(blob, pageHash, settings, providerSettings, qSignal)
-            : translateHybridPrepared(blob, pageHash, settings, providerSettings, qSignal);
+            : translateHybridPrepared(
+                blob,
+                pageHash,
+                settings,
+                providerSettings,
+                qSignal,
+                origin,
+              );
         },
         priority,
         signal,

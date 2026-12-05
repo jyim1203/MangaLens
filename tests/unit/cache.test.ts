@@ -5,9 +5,12 @@ import { describe, expect, it } from "vitest";
 // (cacheLookup/cacheStorePage/…) is the untested driver: IndexedDB doesn't exist
 // in the Node test runtime, same reason prepareImage is untested.
 import {
+  DETECTION_CACHE_VERSION,
   buildCacheKey,
+  buildDetectionCacheKey,
   classifyCacheLookup,
   classifyResnap,
+  estimateDetectionsBytes,
   estimatePageBytes,
   planLruEviction,
   totalAfterPut,
@@ -312,5 +315,25 @@ describe("cache — planLruEviction", () => {
     const plan = planLruEviction([e("a", 100), e("b", 50)], 150, 0);
     expect(plan.keys).toEqual(["a", "b"]);
     expect(plan.remaining).toBe(0);
+  });
+});
+
+describe("cache — buildDetectionCacheKey & estimateDetectionsBytes (Phase 12.2)", () => {
+  it("keys cleanly by imageHash + detectorModel + version, independent of VLM/provider settings", () => {
+    const k1 = buildDetectionCacheKey("hash123", "yolo-bubble");
+    const k2 = buildDetectionCacheKey("hash123", "comic-text-detector");
+    const k3 = buildDetectionCacheKey("hash999", "yolo-bubble");
+    expect(k1).toBe(`hash123|yolo-bubble|d${DETECTION_CACHE_VERSION}`);
+    expect(k1).not.toBe(k2);
+    expect(k1).not.toBe(k3);
+  });
+
+  it("estimates larger byte footprint as regions are added", () => {
+    const emptyBytes = estimateDetectionsBytes([]);
+    const oneBytes = estimateDetectionsBytes([
+      { bbox: { x: 0.1, y: 0.1, w: 0.2, h: 0.2 }, kind: "bubble", confidence: 0.9 },
+    ]);
+    expect(emptyBytes).toBeGreaterThan(0);
+    expect(oneBytes).toBeGreaterThan(emptyBytes);
   });
 });

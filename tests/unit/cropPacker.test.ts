@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { planCropSheets } from "../../src/background/cropPacker";
+import { planCropSheets, planMultiPageCropSheets } from "../../src/background/cropPacker";
 import type { DetectedRegion } from "../../src/shared/types";
 
 function region(x: number, y: number, w: number, h: number): DetectedRegion {
@@ -73,5 +73,34 @@ describe("cropPacker — planCropSheets", () => {
     expect(Math.max(plans[0]!.cells[0]!.dstW, plans[0]!.cells[0]!.dstH)).toBe(
       200,
     );
+  });
+
+  it("planMultiPageCropSheets packs regions from multiple pages onto shared sheet(s) with global [1]..[N] indices", () => {
+    const plans = planMultiPageCropSheets(
+      [
+        {
+          imageW: 1000,
+          imageH: 1400,
+          regions: [region(0.1, 0.1, 0.2, 0.2), region(0.5, 0.1, 0.2, 0.2)],
+        },
+        {
+          imageW: 1000,
+          imageH: 1400,
+          regions: [],
+        },
+        {
+          imageW: 800,
+          imageH: 1200,
+          regions: [region(0.2, 0.3, 0.25, 0.15)],
+        },
+      ],
+      { paddingRatio: 0, maxCropsPerSheet: 16 },
+    );
+    expect(plans).toHaveLength(1);
+    const cells = plans[0]!.cells;
+    expect(cells).toHaveLength(3);
+    expect(cells.map((c) => c.index)).toEqual([1, 2, 3]);
+    expect(cells.map((c) => c.pageIndex)).toEqual([0, 0, 2]);
+    expect(cells.map((c) => c.regionIndex)).toEqual([0, 1, 0]);
   });
 });
