@@ -3,3 +3,7 @@ dist/
 coverage/
 *.zip
 web-ext-artifacts/
+.venv/
+__pycache__/
+*.pyc
+tools/detector-server/models/*.onnx

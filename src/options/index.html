@@ -214,6 +214,49 @@
       </p>
     </section>
 
+    <section id="sec-detection">
+      <h2>Region detection</h2>
+      <label class="field">
+        <span>Detection mode</span>
+        <select id="detection-mode">
+          <option value="vlm">VLM single-shot (built-in)</option>
+          <option value="local-server">Local detector + VLM crops</option>
+          <option value="browser-onnx" disabled>In-browser ONNX (Phase B — coming soon)</option>
+        </select>
+      </label>
+      <div id="local-detector-fields" hidden>
+        <label class="field">
+          <span>Detector model</span>
+          <select id="detector-model"></select>
+        </label>
+        <div class="field">
+          <span>Local server URL</span>
+          <span class="inline">
+            <input
+              type="url"
+              id="detector-endpoint"
+              placeholder="http://127.0.0.1:8765"
+              spellcheck="false"
+            />
+            <button id="test-detector" type="button">Test</button>
+            <span id="detector-test-result" class="test-result"></span>
+          </span>
+        </div>
+        <label class="field">
+          <span>Fallback if offline</span>
+          <span class="inline">
+            <input type="checkbox" id="detector-fallback" />
+            <span>Fall back to VLM single-shot when local server is unreachable</span>
+          </span>
+        </label>
+      </div>
+      <p class="hint">
+        Local mode runs YOLO or comic-text-detector via
+        <code>tools/detector-server</code> ($0) and sends only numbered crops to
+        your VLM.
+      </p>
+    </section>
+
     <section id="sec-translation">
       <h2>Translation</h2>
       <label class="field">

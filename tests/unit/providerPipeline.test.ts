@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   ProviderError,
+  dedupeIdentical,
   extractJsonObject,
   normalizeKind,
   normalizeSourceLang,
@@ -245,6 +246,39 @@ describe("providers/ProviderBase — sanitizePage §2 duplicate/degenerate clean
     const similar = regions.filter((r) => r.original === "與此類似");
     expect(similar.some((r) => Math.abs(r.bbox.w - 0.25) < 1e-6)).toBe(true); // larger kept
     expect(similar.some((r) => Math.abs(r.bbox.w - 0.2) < 1e-6)).toBe(false); // smaller gone
+  });
+
+  it("collapses overlapping substring/duplicate translated text (double-bubble guard)", () => {
+    const regions = [
+      {
+        bbox: { x: 0.29, y: 0.72, w: 0.1, h: 0.12 },
+        original: "Hah, you're bound to use some weird sword style!!",
+        translated: "Hah, you're bound to use some weird sword style!!",
+        isSfx: false,
+        kind: "bubble" as const,
+      },
+      {
+        bbox: { x: 0.25, y: 0.7, w: 0.2, h: 0.2 },
+        original:
+          "Hah, you're bound to use some weird sword style!! Now I really want to see it through the dance!",
+        translated:
+          "Hah, you're bound to use some weird sword style!! Now I really want to see it through the dance — just once!!",
+        isSfx: false,
+        kind: "bubble" as const,
+      },
+      {
+        bbox: { x: 0.7, y: 0.1, w: 0.15, h: 0.2 },
+        original: "Hah, you're bound to use some weird sword style!!",
+        translated: "Hah, you're bound to use some weird sword style!!",
+        isSfx: false,
+        kind: "bubble" as const,
+      },
+    ];
+    const deduped = dedupeIdentical(regions);
+    // Overlapping partial is collapsed into the full merged bubble; disjoint copy survives.
+    expect(deduped).toHaveLength(2);
+    expect(deduped[0]!.translated).toContain("just once!!");
+    expect(deduped[1]!.bbox.x).toBe(0.7);
   });
 });
 

@@ -3,7 +3,7 @@
  * Keep this file dependency-free (imported everywhere, including tests) —
  * type-only imports from ./types are fine, they're erased at compile time.
  */
-import type { ProviderId } from "./types";
+import type { DetectorModelId, ProviderId } from "./types";
 
 /** Extension display name, used in logs and UI. */
 export const EXTENSION_NAME = "MangaLens";
@@ -61,6 +61,22 @@ export const PROVIDER_LABELS: Record<ProviderId, string> = {
   openai: "OpenAI",
   openrouter: "OpenRouter",
   custom: "Custom endpoint",
+};
+
+/**
+ * Bumped whenever the Phase 12A crop-sheet translation prompt/schema in
+ * providers/prompt.ts changes. Separate from {@link PROMPT_VERSION} so hybrid
+ * prompt tweaks never invalidate single-shot `"vlm"` cache entries.
+ */
+export const CROP_PROMPT_VERSION = 2;
+
+/** Default local Python/ONNX detector server URL (Phase 12A). */
+export const DEFAULT_DETECTOR_ENDPOINT = "http://127.0.0.1:8765";
+
+/** Human-readable labels for local detector model ids (Options UI). */
+export const DETECTOR_MODEL_LABELS: Record<DetectorModelId, string> = {
+  "yolo-bubble": "YOLO Bubble (fast, speech/thought bubbles)",
+  "comic-text-detector": "Comic Text Detector (bubbles + captions/SFX)",
 };
 
 /** Keyboard command id from manifest.json — keep in sync with src/manifest.ts. */

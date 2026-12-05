@@ -87,6 +87,36 @@ describe("cache — buildCacheKey", () => {
     // The literal delimiter never leaks out of the encoded segment.
     expect(sneaky.split("|")).toHaveLength(8);
   });
+
+  it("keeps vlm keys identical and isolates hybrid keys by mode/model/cropPromptVersion", () => {
+    const base = buildCacheKey(keyParts());
+    expect(buildCacheKey(keyParts({ detectionMode: "vlm" }))).toBe(base);
+
+    const yolo = buildCacheKey(
+      keyParts({
+        detectionMode: "local-server",
+        detectorModel: "yolo-bubble",
+        cropPromptVersion: 1,
+      }),
+    );
+    const ctd = buildCacheKey(
+      keyParts({
+        detectionMode: "local-server",
+        detectorModel: "comic-text-detector",
+        cropPromptVersion: 1,
+      }),
+    );
+    const bumped = buildCacheKey(
+      keyParts({
+        detectionMode: "local-server",
+        detectorModel: "yolo-bubble",
+        cropPromptVersion: 2,
+      }),
+    );
+    expect(yolo).not.toBe(base);
+    expect(yolo).not.toBe(ctd);
+    expect(yolo).not.toBe(bumped);
+  });
 });
 
 describe("cache — estimatePageBytes", () => {

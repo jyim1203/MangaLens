@@ -10,7 +10,10 @@ import {
   ELLIPSE_MIN_ASPECT,
   INSCRIBE_FLOOR_SCALE,
   PADDING_RATIO,
+  RECT_FEATHER_MASK,
+  BUBBLE_FEATHER_MASK,
   fallbackRadius,
+  featheredFillStyle,
   hexLuma,
   inscribedInnerRect,
   paddedInnerRect,
@@ -323,5 +326,36 @@ describe("widenLabelRect (Phase 9.2 narrow-rect rescue)", () => {
     // A rect WIDER than the padded box (degenerate caller) is also left alone.
     const wider = { left: 0, top: 0, width: 100, height: 100 };
     expect(widenLabelRect(wider, 100, 100)).toBe(wider);
+  });
+
+  it("caps widening to maxWidthRatio when specified (ellipse shoulder safety)", () => {
+    const narrow = { left: 19, top: 24, width: 62, height: 52 };
+    const capped = widenLabelRect(narrow, 100, 100, 0.78);
+    expect(capped.left).toBeCloseTo(11, 5);
+    expect(capped.width).toBeCloseTo(78, 5);
+    expect(capped.top).toBe(24);
+    expect(capped.height).toBe(52);
+  });
+});
+
+describe("featheredFillStyle (Phase 12.1)", () => {
+  it("uses radial ellipse feathering for roundish bubbles/thoughts", () => {
+    expect(featheredFillStyle("bubble", 1)).toEqual({
+      borderRadius: "50%",
+      maskImage: BUBBLE_FEATHER_MASK,
+    });
+    expect(featheredFillStyle("thought", 1.5)).toEqual({
+      borderRadius: "50%",
+      maskImage: BUBBLE_FEATHER_MASK,
+    });
+  });
+
+  it("uses soft 4-edge rect feathering for captions, signs, and extreme-aspect boxes", () => {
+    const cap = featheredFillStyle("caption", 1);
+    expect(cap.borderRadius).toBe("6px");
+    expect(cap.maskImage).toBe(RECT_FEATHER_MASK);
+    expect(cap.maskComposite).toBe("intersect");
+
+    expect(featheredFillStyle("bubble", 4).borderRadius).toBe("6px");
   });
 });

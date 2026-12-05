@@ -276,14 +276,62 @@ export function inscribedInnerRect(
  * Returns the input rect UNCHANGED (same reference) when it is already at least
  * as wide as the padded box, so callers can cheaply detect the no-op. Pure.
  */
-export function widenLabelRect(inner: PxRect, rectW: number, rectH: number): PxRect {
-  const padded = paddedInnerRect(rectW, rectH);
-  if (padded.width <= inner.width) return inner;
-  return { left: padded.left, top: inner.top, width: padded.width, height: inner.height };
+export function widenLabelRect(
+  inner: PxRect,
+  rectW: number,
+  rectH: number,
+  maxWidthRatio = 1 - 2 * PADDING_RATIO,
+): PxRect {
+  const ratio = Math.min(1 - 2 * PADDING_RATIO, Math.max(0.1, maxWidthRatio));
+  const width = rectW * ratio;
+  if (width <= inner.width) return inner;
+  const left = (rectW - width) / 2;
+  return { left, top: inner.top, width, height: inner.height };
 }
 
 /** What the §5 fallback decision yields for a no-shape region. */
 export type FallbackFill = "ellipse" | "rounded";
+
+/** Feathered fill CSS properties (Phase 12.1 — replaces hard polygon clip-paths). */
+export interface FeatheredFillStyle {
+  borderRadius: string;
+  maskImage: string;
+  maskComposite?: string;
+  webkitMaskComposite?: string;
+}
+
+/** Smooth elliptical radial opacity mask: solid interior, feathered rim. */
+export const BUBBLE_FEATHER_MASK =
+  "radial-gradient(ellipse 50% 50% at 50% 50%, #000 76%, rgba(0, 0, 0, 0.9) 88%, transparent 100%)";
+
+/** Soft 4-edge linear fade for rectangular captions / signs / extreme-aspect boxes. */
+export const RECT_FEATHER_MASK =
+  "linear-gradient(to right, transparent, #000 6%, #000 94%, transparent), " +
+  "linear-gradient(to bottom, transparent, #000 6%, #000 94%, transparent)";
+
+/**
+ * Pure feathered-opacity fill decision (Phase 12.1): speech/thought bubbles
+ * with roundish aspect get a soft-feathered ellipse (`border-radius: 50%` +
+ * radial alpha fade); rectangular boxes (captions, signs, extreme aspects) get
+ * a gently edge-feathered rounded rect. Keeps original black ink rims crisp.
+ */
+export function featheredFillStyle(
+  kind: RegionKind | undefined,
+  aspect: number,
+): FeatheredFillStyle {
+  if (fallbackRadius(kind, aspect) === "ellipse") {
+    return {
+      borderRadius: "50%",
+      maskImage: BUBBLE_FEATHER_MASK,
+    };
+  }
+  return {
+    borderRadius: "6px",
+    maskImage: RECT_FEATHER_MASK,
+    maskComposite: "intersect",
+    webkitMaskComposite: "source-in",
+  };
+}
 
 /**
  * §5 ellipse fallback for an UNSHAPED region: `bubble`/`thought` boxes with a

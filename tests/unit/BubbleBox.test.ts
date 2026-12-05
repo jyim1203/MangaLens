@@ -8,6 +8,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  createShadowMeasurer,
   effectiveFillOpacity,
   renderBubbleBox,
 } from "../../src/content/overlay/BubbleBox";
@@ -62,7 +63,7 @@ describe("BubbleBox — §6 fill/label layering", () => {
     expect(box.style.zIndex).toBe(""); // auto — the box must NOT form a stacking context
   });
 
-  it("keeps the layering with a shape (text wrapper at z-index 2, fill at 1)", () => {
+  it("keeps the layering even when legacy shape points are present (Phase 12.1 feathered fill)", () => {
     const box = renderBubbleBox(
       region({ shape: SQUARE_SHAPE, fillColor: "#ffffff" }),
       RECT,
@@ -70,10 +71,10 @@ describe("BubbleBox — §6 fill/label layering", () => {
       makeMeasure,
     );
     const fill = box.children[0] as HTMLElement;
-    const textLayer = box.children[1] as HTMLElement;
+    const label = box.children[1] as HTMLElement;
     expect(fill.style.zIndex).toBe("1");
-    expect(textLayer.style.zIndex).toBe("2");
-    expect(textLayer.style.position).toBe("absolute"); // §5: positioned at the inscribed rect
+    expect(fill.style.clipPath).toBe(""); // no hard polygon clip-path
+    expect(label.style.zIndex).toBe("2");
     expect(box.style.zIndex).toBe("");
   });
 });
@@ -93,76 +94,55 @@ describe("BubbleBox — Phase 9.2 narrow-rect rescue", () => {
     };
   };
 
-  // A tall narrow shape (x 0.2–0.3 of a 0.5-wide bbox → 40..60 px in the 100 px
-  // box): the inscribed search can't fit and floors at 0.6× → a 52.8 px column.
-  const NARROW_SHAPE: Array<[number, number]> = [
-    [0.2, 0.05],
-    [0.3, 0.05],
-    [0.3, 0.45],
-    [0.2, 0.45],
-  ];
+  // Roundish 100x100 bubble shrinks inner width to 88 / sqrt(2) ≈ 62.23 px.
+  const ELLIPSE_INNER_W = 88 * Math.SQRT1_2;
 
-  it("widens the label to the padded-box width when the longest word can't fit", () => {
+  it("widens the label to the capped ellipse width when the longest word can't fit", () => {
     const box = renderBubbleBox(
-      region({ shape: NARROW_SHAPE, fillColor: "#ffffff", translated: "Extraordinary" }),
+      region({ fillColor: "#ffffff", translated: "Extraordinary" }),
       RECT,
       FONT,
       wordMeasure,
     );
-    const textLayer = box.children[1] as HTMLElement;
-    // Widened: full padded-box width (88 px, left 6), vertical placement kept
-    // (the floor rect's top 23.6, height 52.8 — the shape's visual middle).
-    expect(parseFloat(textLayer.style.left)).toBeCloseTo(6, 5);
-    expect(parseFloat(textLayer.style.width)).toBeCloseTo(88, 5);
-    expect(parseFloat(textLayer.style.top)).toBeCloseTo(23.6, 5);
-    expect(parseFloat(textLayer.style.height)).toBeCloseTo(52.8, 5);
+    const label = box.children[1] as HTMLElement;
+    expect(parseFloat(label.style.width)).toBeCloseTo(78, 5);
   });
 
-  it("keeps the inscribed rect when every word fits it (no gratuitous widening)", () => {
+  it("keeps the ellipse inner rect when every word fits it (no gratuitous widening)", () => {
     const box = renderBubbleBox(
-      region({ shape: NARROW_SHAPE, fillColor: "#ffffff", translated: "No." }),
+      region({ fillColor: "#ffffff", translated: "No." }),
       RECT,
       FONT,
       wordMeasure,
     );
-    const textLayer = box.children[1] as HTMLElement;
-    expect(parseFloat(textLayer.style.width)).toBeCloseTo(52.8, 5); // floor rect, unwidened
-    expect(parseFloat(textLayer.style.left)).toBeCloseTo(23.6, 5);
+    const label = box.children[1] as HTMLElement;
+    expect(parseFloat(label.style.width)).toBeCloseTo(ELLIPSE_INNER_W, 5);
   });
 
-  // Phase 9.3: cap-then-widen. A word that FITS the narrow rect at a small px now
-  // renders small AND whole INSIDE the bubble, rather than widening (the 9.2
-  // eager-widen would have overhung the shape). Only a word that can't fit at
-  // minPx still widens.
   it("caps a fitting word to a small size in the narrow rect — does NOT widen (9.3)", () => {
-    // "Besides" (7 glyphs) fits 52.8 px unbroken only up to 12 px (7·0.6·13 > 52.8);
-    // under 9.2 the fitted-then-probed size overflowed and widened — 9.3 caps instead.
+    // "Besides" (7 glyphs) fits ~62.23 px unbroken up to 14 px (7·0.6·14 = 58.8 ≤ 62.23).
     const box = renderBubbleBox(
-      region({ shape: NARROW_SHAPE, fillColor: "#ffffff", translated: "Besides" }),
+      region({ fillColor: "#ffffff", translated: "Besides" }),
       RECT,
       FONT,
       wordMeasure,
     );
-    const textLayer = box.children[1] as HTMLElement;
-    const label = textLayer.children[0] as HTMLElement;
-    expect(parseFloat(textLayer.style.width)).toBeCloseTo(52.8, 5); // inscribed width, unwidened
-    expect(parseFloat(textLayer.style.left)).toBeCloseTo(23.6, 5);
-    expect(parseFloat(label.style.fontSize)).toBe(12); // capped to the word-fit size
+    const label = box.children[1] as HTMLElement;
+    expect(parseFloat(label.style.width)).toBeCloseTo(ELLIPSE_INNER_W, 5);
+    expect(parseFloat(label.style.fontSize)).toBe(14);
   });
 
   it("widens AND caps when the word can't fit even at minPx (9.3 fallback)", () => {
-    // "Extraordinary" (13) overflows 52.8 px at minPx 8 → widen to 88 px, then the
-    // recomputed cap (13·0.6·11 ≤ 88 < 13·0.6·12) fixes the refit at 11 px.
+    // "Extraordinary" (13) overflows 62.23 px at minPx 8 → widen to 78 px (ellipse cap), then 10 px fits.
     const box = renderBubbleBox(
-      region({ shape: NARROW_SHAPE, fillColor: "#ffffff", translated: "Extraordinary" }),
+      region({ fillColor: "#ffffff", translated: "Extraordinary" }),
       RECT,
       FONT,
       wordMeasure,
     );
-    const textLayer = box.children[1] as HTMLElement;
-    const label = textLayer.children[0] as HTMLElement;
-    expect(parseFloat(textLayer.style.width)).toBeCloseTo(88, 5); // widened
-    expect(parseFloat(label.style.fontSize)).toBe(11); // capped on the widened width
+    const label = box.children[1] as HTMLElement;
+    expect(parseFloat(label.style.width)).toBeCloseTo(78, 5);
+    expect(parseFloat(label.style.fontSize)).toBe(10);
   });
 });
 
@@ -250,32 +230,31 @@ describe("BubbleBox — Phase 9.5 §3 drawRect (fallback cover-pad geometry)", (
   });
 });
 
-describe("BubbleBox — §7 ellipse gate (snapped regions only)", () => {
-  it("a snapped-but-shapeless roundish bubble (fillColor, no shape) takes the ellipse", () => {
+describe("BubbleBox — Phase 12.1 feathered opacity fill (replaces clip-path)", () => {
+  it("renders a feathered elliptical fill for roundish bubbles (with or without fillColor)", () => {
     const box = renderBubbleBox(
-      region({ fillColor: "#ffffff" }), // no shape, aspect 1
+      region({ fillColor: "#ffffff" }),
       RECT,
       FONT,
       makeMeasure,
     );
     expect(box.style.borderRadius).toBe("50%");
+    const fill = box.children[0] as HTMLElement;
+    expect(fill.style.getPropertyValue("mask-image")).toContain("radial-gradient");
+    expect(fill.style.clipPath).toBe("");
   });
 
-  it("an UNSNAPPED roundish bubble (no fillColor) keeps the 8 px rounded rect", () => {
-    const box = renderBubbleBox(region(), RECT, FONT, makeMeasure); // no fillColor
-    expect(box.style.borderRadius).toBe("8px");
-  });
-
-  it("a shaped region draws the clip-path and drops the box radius to 0 (never fallback)", () => {
+  it("renders a soft-feathered rounded rect for captions/signs", () => {
     const box = renderBubbleBox(
-      region({ shape: SQUARE_SHAPE, fillColor: "#ffffff" }),
+      region({ kind: "caption" }),
       RECT,
       FONT,
       makeMeasure,
     );
+    expect(box.style.borderRadius).toBe("6px");
     const fill = box.children[0] as HTMLElement;
-    expect(fill.style.clipPath).toContain("path(");
-    expect(box.style.borderRadius).toBe("0px");
+    expect(fill.style.getPropertyValue("mask-image")).toContain("linear-gradient");
+    expect(fill.style.clipPath).toBe("");
   });
 });
 
@@ -319,5 +298,34 @@ describe("BubbleBox — Phase 10 §1 peek (reveal the art)", () => {
         peek: true,
       }),
     ).not.toThrow();
+  });
+});
+
+describe("createShadowMeasurer — word-probe vs wrap layout", () => {
+  it("uses max-content + nowrap for WORD_PROBE_WIDTH (>= 100000) and px width + wrap otherwise", () => {
+    const el = document.createElement("div");
+    let observedWidth = "";
+    let observedWhiteSpace = "";
+    Object.defineProperty(el, "scrollWidth", {
+      get: () => {
+        observedWidth = el.style.width;
+        observedWhiteSpace = el.style.whiteSpace;
+        return 42;
+      },
+    });
+    Object.defineProperty(el, "scrollHeight", { get: () => 20 });
+
+    const probe = createShadowMeasurer(el, FONT)(100000);
+    const probeRes = probe("Extraordinary", 16);
+    expect(observedWidth).toBe("max-content");
+    expect(observedWhiteSpace).toBe("nowrap");
+    // stroke: true adds round(16 * 0.16) = 3px strokePad on both axes
+    expect(probeRes).toEqual({ w: 45, h: 23 });
+
+    const wrap = createShadowMeasurer(el, { ...FONT, stroke: false })(120);
+    const wrapRes = wrap("Hello world", 16);
+    expect(observedWidth).toBe("120px");
+    expect(observedWhiteSpace).toBe("normal");
+    expect(wrapRes).toEqual({ w: 42, h: 20 });
   });
 });

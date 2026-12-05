@@ -611,3 +611,104 @@ describe("per-adapter batch request shape (F12, §4.2)", () => {
     expect(requestBody(fetchMock)).toHaveProperty("max_tokens", 32000);
   });
 });
+
+describe("Phase 12A — translateCrops across providers", () => {
+  const sheetBlob = new Blob([new Uint8Array([1, 2, 3])], { type: "image/jpeg" });
+  const contextBlob = new Blob([new Uint8Array([4, 5, 6])], { type: "image/jpeg" });
+
+  it("Gemini: sends sheet + context and parses numbered crop items", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    source_lang: "ja",
+                    items: [
+                      { index: 1, original: "やあ", translated: "Hey", is_sfx: false, kind: "bubble" },
+                      { index: 2, original: "ドン", translated: "BAM", is_sfx: true, kind: "sfx" },
+                    ],
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+        usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 40 },
+      }),
+    );
+    const provider = new GeminiProvider("gemini", { fetchFn: fetchMock });
+    const res = await provider.translateCrops(
+      { sheetBlob, indices: [1, 2], contextBlob },
+      makeSettings({ provider: "gemini" }),
+      new AbortController().signal,
+    );
+    expect(res.sourceLang).toBe("ja");
+    expect(res.items.get(1)?.translated).toBe("Hey");
+    expect(res.items.get(2)?.isSfx).toBe(true);
+    expect(res.tokensIn).toBe(120);
+    expect(res.tokensOut).toBe(40);
+    const body = requestBody(fetchMock);
+    const schema = JSON.stringify((body.generationConfig as Record<string, unknown>).responseSchema);
+    expect(schema).toContain('"items"');
+    expect(schema).not.toContain('"bbox"');
+  });
+
+  it("OpenAI & Anthropic: use crop strict schema / tool input and support repair retry", async () => {
+    const oaiFetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({ choices: [{ message: { content: "not json" } }] }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  source_lang: "ko",
+                  items: [
+                    { index: 1, original: "안녕", translated: "Hi", is_sfx: false, kind: "none" },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+      );
+    const openai = createOpenAiProvider({ fetchFn: oaiFetch, sleep: async () => {} });
+    const oaiRes = await openai.translateCrops(
+      { sheetBlob, indices: [1] },
+      makeSettings({ provider: "openai" }),
+      new AbortController().signal,
+    );
+    expect(oaiFetch).toHaveBeenCalledTimes(2); // primary malformed -> 1 repair retry
+    expect(oaiRes.items.get(1)?.kind).toBeUndefined(); // "none" mapped to undefined
+
+    const antFetch = vi.fn().mockResolvedValue(
+      jsonResponse({
+        content: [
+          {
+            type: "tool_use",
+            name: "emit_translation",
+            input: {
+              source_lang: "ja",
+              items: [{ index: 3, original: "行くぞ", translated: "Let's go", is_sfx: false }],
+            },
+          },
+        ],
+      }),
+    );
+    const anthropic = new AnthropicProvider("anthropic", { fetchFn: antFetch });
+    const antRes = await anthropic.translateCrops(
+      { sheetBlob, indices: [3] },
+      makeSettings({ provider: "anthropic" }),
+      new AbortController().signal,
+    );
+    expect(antRes.items.get(3)?.translated).toBe("Let's go");
+    const tools = requestBody(antFetch).tools as { input_schema: unknown }[];
+    expect(JSON.stringify(tools[0]!.input_schema)).toContain('"items"');
+  });
+});

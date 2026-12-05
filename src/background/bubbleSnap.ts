@@ -36,7 +36,7 @@ import { isBubbleKind } from "../shared/regionKind";
  * invisible to end users. Flip to false or delete when the batch fix lands; the
  * `DEBUG_SNAP`-style flag keeps it trivially greppable (PHASE-9.5-HANDOFF idiom).
  */
-const SNAP_STATS = true;
+const SNAP_STATS = false;
 
 /**
  * A minimal RGBA bitmap — the shape `getImageData` returns, so the pure core can
@@ -404,9 +404,12 @@ export const PAPER_BLACK_LUMA = 12;
  * output for already-cached pages, re-snapped locally at zero provider spend);
  * 4 = Phase 9.4 §2 ({@link SNAP_CONFINE_EXPAND_LOOSE} Stage-1b cascade — a lone
  * region that fails the 0.5 wall is retried at 1.0, recovering undersized/offset
- * bubbles whose true extent runs just past 2× the box, re-snapped locally).
+ * bubbles whose true extent runs just past 2× the box, re-snapped locally);
+ * 5 = Phase 12.1 (replace flood-fill + polygon contour snapping in
+ * {@link snapPageRegions} with fast interior paper-color sampling only, paired
+ * with BubbleBox's feathered opacity fill).
  */
-export const SNAP_VERSION = 4;
+export const SNAP_VERSION = 5;
 
 /**
  * Dilate a filled mask by 1 px (3×3 max) inside the blob's padded bounds.
@@ -751,6 +754,15 @@ function channelMedian(hist: Uint32Array, area: number): number {
   return 255;
 }
 
+/** Convert a median RGB triple to `#rrggbb` with paper white/black snap. */
+function rgbToPaperHex(r: number, g: number, b: number): string {
+  const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+  if (luma >= PAPER_WHITE_LUMA) return "#ffffff";
+  if (luma <= PAPER_BLACK_LUMA) return "#000000";
+  const hex = (v: number): string => v.toString(16).padStart(2, "0");
+  return `#${hex(r)}${hex(g)}${hex(b)}`;
+}
+
 /**
  * Phase 9.1 §2: the accepted blob's per-channel MEDIAN color as `#rrggbb`, with a
  * paper snap. The median (not the Phase 9 mean) is the blob's dominant color,
@@ -766,11 +778,47 @@ function blobFillHex(blob: FilledBlob): string {
   const r = channelMedian(blob.histR, area);
   const g = channelMedian(blob.histG, area);
   const b = channelMedian(blob.histB, area);
-  const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-  if (luma >= PAPER_WHITE_LUMA) return "#ffffff";
-  if (luma <= PAPER_BLACK_LUMA) return "#000000";
-  const hex = (v: number): string => v.toString(16).padStart(2, "0");
-  return `#${hex(r)}${hex(g)}${hex(b)}`;
+  return rgbToPaperHex(r, g, b);
+}
+
+/**
+ * Sample the dominant paper color inside a pre-shaped region (Phase 12A YOLO
+ * segmentation polygons already have `shape`, so they skip flood-fill). Takes
+ * the per-channel median over a 9×9 grid inside the inner 50% of `bbox` so
+ * foreground glyph strokes are outvoted by the surrounding paper.
+ */
+export function sampleCenterFillColor(img: SnapBitmap, bbox: BBox): string {
+  const histR = new Uint32Array(256);
+  const histG = new Uint32Array(256);
+  const histB = new Uint32Array(256);
+  const x0 = bbox.x + bbox.w * 0.25;
+  const y0 = bbox.y + bbox.h * 0.25;
+  const w = bbox.w * 0.5;
+  const h = bbox.h * 0.5;
+  let count = 0;
+  for (let gy = 0; gy < 9; gy++) {
+    const py = Math.min(
+      img.height - 1,
+      Math.max(0, Math.round((y0 + ((gy + 0.5) / 9) * h) * (img.height - 1))),
+    );
+    for (let gx = 0; gx < 9; gx++) {
+      const px = Math.min(
+        img.width - 1,
+        Math.max(0, Math.round((x0 + ((gx + 0.5) / 9) * w) * (img.width - 1))),
+      );
+      const idx = (py * img.width + px) * 4;
+      histR[img.data[idx]!]!++;
+      histG[img.data[idx + 1]!]!++;
+      histB[img.data[idx + 2]!]!++;
+      count++;
+    }
+  }
+  if (count === 0) return "#ffffff";
+  return rgbToPaperHex(
+    channelMedian(histR, count),
+    channelMedian(histG, count),
+    channelMedian(histB, count),
+  );
 }
 
 // --- Phase 9.1 §4: seed rescue for offset provider boxes --------------------
@@ -1529,13 +1577,17 @@ function applySwallowGuard(
  */
 export function snapAllRegions(
   img: SnapBitmap,
-  regions: readonly { bbox: BBox; kind?: RegionKind }[],
+  regions: readonly { bbox: BBox; kind?: RegionKind; shape?: ShapePoints }[],
   opts: SnapOptions = {},
 ): (SnapResult | null)[] {
   const iouThresh = opts.sharedBlobIou ?? SHARED_BLOB_IOU;
   const covThresh = opts.swallowCoverage ?? SWALLOW_COVERAGE;
   const orig = regions.map((r) => r.bbox);
-  const eligible = regions.map((r) => shouldSnapKind(r.kind));
+  // Pre-shaped regions (e.g. Phase 12A YOLO segmentation polygons) already carry
+  // exact outlines and must not be re-flood-filled.
+  const eligible = regions.map(
+    (r) => shouldSnapKind(r.kind) && !(r.shape && r.shape.length >= 3),
+  );
 
   // Stage 1a — DETECTION: independent snaps with §1 confinement DISABLED, so a
   // connected multi-bubble blob is still filled (and thus DETECTED) as one union
@@ -1643,52 +1695,39 @@ export async function snapPageRegions(
       height: size.height,
     };
 
-    // Pure orchestrator: independent snaps → shared-blob split → swallow guard.
-    const snaps = snapAllRegions(snapBitmap, page.regions);
-    // Phase 10.1 measurement: how many bubble/thought regions actually snapped vs
-    // fell back to the loose provider box (the batch-degradation symptom). `origin`
-    // tags the caller ("solo" / "batch:N" / "region") so a live-pass console groups
-    // the accept rate by realized batch size. Never throws (rule 6): a bad log must
-    // not break snap, so it is best-effort. A drag-select's clampRect can turn a
-    // further snap into a fallback below; `snapped` here is the pre-clamp accept
-    // count, which is the batch-quality signal we want (page paths pass no clampRect).
+    // Phase 12.1: replace flood-fill + polygon contour tracing with fast
+    // interior paper-color sampling only; BubbleBox renders a soft feathered
+    // opacity fill instead of a hard polygon clip-path. Keeping the decode
+    // local preserves white/dark-flash polarity detection at zero provider cost
+    // and replays onto existing cache entries via SNAP_VERSION = 5.
+    const regions = page.regions.map((region) => {
+      const box = clampRect ? clampBoxToRect(region.bbox, clampRect) ?? region.bbox : region.bbox;
+      const base = region.shape ? { ...region, shape: undefined, bbox: box } : { ...region, bbox: box };
+      if (base.shape === undefined && "shape" in base) {
+        delete base.shape;
+      }
+      if (shouldSnapKind(base.kind) && !base.fillColor) {
+        return {
+          ...base,
+          fillColor: sampleCenterFillColor(snapBitmap, base.bbox),
+        };
+      }
+      return base;
+    });
+
     if (SNAP_STATS) {
       try {
-        const eligible = page.regions.reduce(
-          (n, r) => (shouldSnapKind(r.kind) ? n + 1 : n),
-          0,
-        );
-        const snapped = snaps.reduce((n, s) => (s ? n + 1 : n), 0);
+        const sampled = regions.filter((r) => shouldSnapKind(r.kind) && Boolean(r.fillColor)).length;
         // eslint-disable-next-line no-console
         console.log(
           `[MangaLens:snap] ${origin ?? "solo"} ` +
             `hash=${(page.imageHash ?? "").slice(0, 8)} ` +
-            `regions=${page.regions.length} eligible=${eligible} ` +
-            `snapped=${snapped} fallback=${eligible - snapped}`,
+            `regions=${page.regions.length} sampled=${sampled}`,
         );
       } catch {
-        /* measurement only — never break snap */
+        /* measurement only */
       }
     }
-    const regions = page.regions.map((region, i) => {
-      const snapped = snaps[i];
-      if (!snapped) return region; // non-eligible / no accept / reverted → provider box
-      // Drag-select: clamp only the BBOX to the selection. WHY the shape is NOT
-      // polygon-clipped: shape points outside the clamped box land outside
-      // [0, rectW]×[0, rectH] at render time and the box's `overflow: hidden`
-      // crops them — identical result, zero clipping code (Phase 9 §3).
-      const box = clampRect ? clampBoxToRect(snapped.bbox, clampRect) : snapped.bbox;
-      if (!box) return region; // snapped entirely outside the selection — keep it
-      // Phase 9: stamp the traced shape + sampled fill color so the cache
-      // replays shaped fills with zero spend (deterministic memoization, the
-      // 7.5 precedent — NOT a provider claim). Absent fields stay absent.
-      return {
-        ...region,
-        bbox: box,
-        ...(snapped.shape ? { shape: snapped.shape } : {}),
-        ...(snapped.fillColor ? { fillColor: snapped.fillColor } : {}),
-      };
-    });
 
     return { ...page, regions };
   } catch {

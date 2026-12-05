@@ -30,6 +30,8 @@ import type {
 import { iou, remapBboxFromTile } from "../imagePrep";
 import {
   buildBatchUserText,
+  buildCropSystemPrompt,
+  buildCropUserText,
   buildPromptContext,
   buildSystemPrompt,
   buildUserText,
@@ -191,6 +193,95 @@ export function parseModelJson(raw: string): unknown {
       cause: err,
     });
   }
+}
+
+/** One translated item returned for a numbered crop cell (Phase 12A). */
+export interface CropItemTranslation {
+  index: number;
+  original: string;
+  translated: string;
+  isSfx: boolean;
+  kind?: RegionKind;
+}
+
+/** Validated + sanitized result of translating one crop sheet (Phase 12A). */
+export interface CropSheetResult {
+  sourceLang: string;
+  items: Map<number, CropItemTranslation>;
+  tokensIn?: number;
+  tokensOut?: number;
+}
+
+/**
+ * Shape-validate a parsed crop-sheet response: `{ source_lang, items: [...] }`.
+ * @throws {ProviderError} `malformed` if `items` is not an array.
+ */
+export function validateCropShape(parsed: unknown): {
+  source_lang: string;
+  items: unknown[];
+} {
+  if (!isPlainObject(parsed)) {
+    throw new ProviderError("malformed", "Crop response was not a JSON object");
+  }
+  if (!Array.isArray(parsed.items)) {
+    throw new ProviderError("malformed", "Crop response has no items array");
+  }
+  const sourceLang =
+    typeof parsed.source_lang === "string" ? parsed.source_lang : "und";
+  return { source_lang: sourceLang, items: parsed.items };
+}
+
+/**
+ * Validate and normalize parsed crop items, filtering to `validIndices` and
+ * enforcing the same >30% missing-translation repair threshold as {@link sanitizePage}.
+ */
+export function sanitizeCrops(
+  raw: { source_lang: string; items: unknown[] },
+  validIndices: ReadonlySet<number>,
+): { sourceLang: string; items: Map<number, CropItemTranslation> } {
+  const items = new Map<number, CropItemTranslation>();
+  let considered = 0;
+  let needsRetry = 0;
+
+  for (const entry of raw.items) {
+    if (!isPlainObject(entry)) continue;
+    const idx = Number(entry.index);
+    if (!Number.isInteger(idx) || !validIndices.has(idx)) continue;
+
+    const original =
+      typeof entry.original === "string" ? entry.original.trim() : "";
+    if (!original) continue;
+
+    considered++;
+    const translated =
+      typeof entry.translated === "string" ? entry.translated.trim() : "";
+    if (!translated) {
+      needsRetry++;
+      continue;
+    }
+
+    if (!items.has(idx)) {
+      items.set(idx, {
+        index: idx,
+        original,
+        translated,
+        isSfx: entry.is_sfx === true,
+        kind: normalizeKind(entry.kind),
+      });
+    }
+  }
+
+  if (considered > 0 && needsRetry / considered > NEEDS_RETRY_FRACTION) {
+    throw new ProviderError(
+      "malformed",
+      `${needsRetry}/${considered} crops had no translation`,
+    );
+  }
+
+  return {
+    sourceLang: normalizeSourceLang(raw.source_lang),
+    items,
+  };
 }
 
 /** A validated (but not yet sanitized) page: shape-checked, values still raw. */
@@ -544,27 +635,64 @@ function bboxArea(bbox: BBox): number {
   return bbox.w * bbox.h;
 }
 
+/** Fraction of the smaller box covered by the intersection of `a` and `b`. */
+function overlapContainment(a: BBox, b: BBox): number {
+  const minA = Math.min(bboxArea(a), bboxArea(b));
+  if (minA <= 0) return 0;
+  const ix = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+  const iy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+  return (ix * iy) / minA;
+}
+
+/** Normalize text for duplicate/substring comparison (lowercase, strip punctuation). */
+function normalizeComparableText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** True when two overlapping balloon regions carry the same or subset dialogue. */
+function isDuplicateTextPair(a: TranslatedRegion, b: TranslatedRegion): boolean {
+  const origA = normalizeComparableText(a.original);
+  const origB = normalizeComparableText(b.original);
+  if (origA && origB) {
+    if (origA === origB) return true;
+    const shorter = origA.length <= origB.length ? origA : origB;
+    const longer = origA.length <= origB.length ? origB : origA;
+    if (shorter.length >= 4 && longer.includes(shorter)) return true;
+  }
+
+  const trA = normalizeComparableText(a.translated);
+  const trB = normalizeComparableText(b.translated);
+  if (trA && trB) {
+    if (trA === trB) return true;
+    const shorter = trA.length <= trB.length ? trA : trB;
+    const longer = trA.length <= trB.length ? trB : trA;
+    if (shorter.length >= 10 && longer.includes(shorter)) return true;
+
+    const wordsA = new Set(trA.split(" ").filter(Boolean));
+    const wordsB = new Set(trB.split(" ").filter(Boolean));
+    if (wordsA.size >= 3 && wordsB.size >= 3) {
+      let common = 0;
+      for (const w of wordsA) if (wordsB.has(w)) common++;
+      const union = wordsA.size + wordsB.size - common;
+      if (union > 0 && common / union >= 0.65) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Collapse duplicate detections of the SAME text, keeping one region per cluster
- * (PROMPTS.md §6.3, extended Phase 9.5 §2). Two complementary rules, evaluated per
- * already-kept region in reading order:
+ * (PROMPTS.md §6.3, extended Phase 9.5 §2 + Phase 12.2 overlap/substring guard).
  *
- *  - **General (all kinds):** exact-`original` + IoU > {@link IDENTICAL_DEDUPE_IOU}
- *    (0.85) → the later region is the same detection; drop it, keep the first. The
- *    pre-9.5 behaviour, unchanged for `sfx`/`sign`/`other`/untyped regions.
- *  - **Overlap-gated balloon collapse (§2, `bubble`/`thought`/`caption` only):**
- *    NORMALIZED-identical `original` (so newline-wrapped OCR matches) + IoU >
- *    {@link IDENTICAL_OVERLAP_IOU} (0.3) → the same balloon detected twice; keep the
- *    LARGER-area region (the bigger box is likelier the real balloon; the smaller is
- *    the spurious echo), dropping the other.
- *
- * WHY overlap-gated + kind-scoped (the user's explicit steer): repeated dialogue
- * across a real conversation lives in SEPARATE, non-overlapping balloons (IoU ≈ 0)
- * — never collapse those; two detections of the SAME balloon overlap. A disjoint
- * third copy (Call-11 r18) intentionally SURVIVES — one stray copy is far less harm
- * than risking a genuinely repeated line. Pure and order-deterministic.
+ * Pure and order-deterministic; exported so the Phase 12A hybrid assembler
+ * (`translateHandlers.ts`) shares the exact same guard against double-painted
+ * text in connected/nested bubbles.
  */
-function dedupeIdentical(regions: TranslatedRegion[]): TranslatedRegion[] {
+export function dedupeIdentical(regions: TranslatedRegion[]): TranslatedRegion[] {
   const out: TranslatedRegion[] = [];
   for (const region of regions) {
     let merged = false;
@@ -576,9 +704,23 @@ function dedupeIdentical(regions: TranslatedRegion[]): TranslatedRegion[] {
         normalizeOriginal(existing.original) === normalizeOriginal(region.original) &&
         iou(existing.bbox, region.bbox) > IDENTICAL_OVERLAP_IOU
       ) {
-        // Same balloon detected twice → keep the larger; replace the kept region
-        // when the incoming one is bigger. Either way the incoming isn't appended.
         if (bboxArea(region.bbox) > bboxArea(existing.bbox)) out[i] = region;
+        merged = true;
+        break;
+      }
+      // Phase 12.2: overlapping balloon-ish regions whose text is duplicate or
+      // a substring (e.g. an inner lobe overlapping a merged double-bubble).
+      if (
+        isOverlapDedupeKind(existing.kind) &&
+        isOverlapDedupeKind(region.kind) &&
+        overlapContainment(existing.bbox, region.bbox) >= 0.35 &&
+        isDuplicateTextPair(existing, region)
+      ) {
+        const keepIncoming =
+          region.translated.length > existing.translated.length ||
+          (region.translated.length === existing.translated.length &&
+            bboxArea(region.bbox) > bboxArea(existing.bbox));
+        if (keepIncoming) out[i] = region;
         merged = true;
         break;
       }
@@ -675,6 +817,11 @@ export interface BatchImage {
 export interface BatchBuildContext extends BuildContextBase {
   /** The N page images, in order; `pages[i]` of the response corresponds to `images[i]`. */
   images: BatchImage[];
+  /**
+   * Delivery schema variant: `"batch"` (default F12 multi-page) or `"crop"`
+   * (Phase 12A numbered crop collage + optional context thumbnail).
+   */
+  schemaVariant?: "batch" | "crop";
 }
 
 /** Injectable seams so retry/backoff and HTTP are unit-testable without waiting or a network. */
@@ -1170,6 +1317,111 @@ export abstract class ProviderBase implements Translator {
         createdAt,
       };
     });
+  }
+
+  /**
+   * Translate one numbered crop collage sheet (plus optional full-page context
+   * thumbnail) for Phase 12A hybrid detection. Reuses `buildBatchRequest` with
+   * `schemaVariant: "crop"`, along with rate-limit/network backoff, 400
+   * downgrade, and one-shot malformed-JSON repair retry.
+   */
+  async translateCrops(
+    input: {
+      sheetBlob: Blob;
+      indices: readonly number[];
+      contextBlob?: Blob;
+    },
+    settings: ProviderSettings,
+    signal: AbortSignal,
+  ): Promise<CropSheetResult> {
+    this.throwIfAborted(signal);
+    if (!settings.apiKey) {
+      throw new ProviderError("auth", "No API key configured", {
+        provider: this.providerId,
+      });
+    }
+    if (input.indices.length === 0) {
+      return { sourceLang: "und", items: new Map() };
+    }
+
+    const images: BatchImage[] = [
+      {
+        imageBase64: await blobToBase64(input.sheetBlob),
+        mime: input.sheetBlob.type || "image/jpeg",
+      },
+    ];
+    const hasContext = input.contextBlob !== undefined;
+    if (input.contextBlob) {
+      images.push({
+        imageBase64: await blobToBase64(input.contextBlob),
+        mime: input.contextBlob.type || "image/jpeg",
+      });
+    }
+
+    const model = settings.model || this.defaultModel;
+    const promptCtx = buildPromptContext(settings);
+    const systemPrompt = buildCropSystemPrompt(promptCtx);
+    const baseCtx: Omit<BatchBuildContext, "userText" | "temperature"> = {
+      systemPrompt,
+      images,
+      model,
+      settings,
+      mode: "json_schema",
+      schemaVariant: "crop",
+    };
+
+    const validIndices = new Set(input.indices);
+    const output = await this.callAndExtractBatch(
+      {
+        ...baseCtx,
+        userText: buildCropUserText(promptCtx, input.indices, { hasContext }),
+        temperature: settings.temperature,
+      },
+      signal,
+    );
+
+    try {
+      return this.finishCrops(output, validIndices);
+    } catch (err) {
+      if (err instanceof ProviderError && err.kind === "malformed") {
+        log.debug("crop response malformed — running one repair retry");
+        const repaired = await this.callAndExtractBatch(
+          {
+            ...baseCtx,
+            userText: buildCropUserText(promptCtx, input.indices, {
+              hasContext,
+              repair: true,
+            }),
+            temperature: 0,
+          },
+          signal,
+        );
+        return this.finishCrops(repaired, validIndices);
+      }
+      throw err;
+    }
+  }
+
+  /** Run one extracted crop-sheet output through validation + sanitization. */
+  private finishCrops(
+    output: ProviderOutput,
+    validIndices: ReadonlySet<number>,
+  ): CropSheetResult {
+    if (output.kind === "refusal") {
+      throw new ProviderError("refusal", output.message, {
+        provider: this.providerId,
+      });
+    }
+    const parsed =
+      output.kind === "text" ? parseModelJson(output.value) : output.value;
+    const raw = validateCropShape(parsed);
+    const { sourceLang, items } = sanitizeCrops(raw, validIndices);
+    return {
+      sourceLang,
+      items,
+      tokensIn: output.usage?.tokensIn,
+      tokensOut: output.usage?.tokensOut,
+    };
   }
 
   /** Throw a typed abort if the signal already fired (before any work). */

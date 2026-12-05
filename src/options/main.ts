@@ -18,7 +18,11 @@ import {
   getCacheStats,
 } from "../background/cache";
 import { COST_KEY, getCostStats } from "../background/costTracker";
-import { DEFAULT_MODELS, PROVIDER_LABELS } from "../shared/constants";
+import {
+  DEFAULT_MODELS,
+  DETECTOR_MODEL_LABELS,
+  PROVIDER_LABELS,
+} from "../shared/constants";
 import { resolveI18n } from "../shared/i18nDom";
 import { languageOptions } from "../shared/languages";
 import { createLogger } from "../shared/log";
@@ -29,7 +33,13 @@ import {
   type Settings,
   type SettingsPatch,
 } from "../shared/settings";
-import { PROVIDER_IDS, type ProviderId } from "../shared/types";
+import {
+  DETECTOR_MODELS,
+  PROVIDER_IDS,
+  type DetectionMode,
+  type DetectorModelId,
+  type ProviderId,
+} from "../shared/types";
 import { formatBytes, formatTokens, formatUsd } from "../shared/format";
 import {
   NUMERIC_FIELDS,
@@ -40,6 +50,7 @@ import {
   honorificsValue,
   maskApiKey,
   modelPatch,
+  normalizeDetectorUrl,
   normalizeHostname,
   numericFieldPatch,
   numericFieldValue,
@@ -261,6 +272,13 @@ function renderProviderRows(settings: Settings): void {
 
 const els = {
   provider: must<HTMLSelectElement>("provider"),
+  detectionMode: must<HTMLSelectElement>("detection-mode"),
+  localDetectorFields: must<HTMLDivElement>("local-detector-fields"),
+  detectorModel: must<HTMLSelectElement>("detector-model"),
+  detectorEndpoint: must<HTMLInputElement>("detector-endpoint"),
+  testDetector: must<HTMLButtonElement>("test-detector"),
+  detectorTestResult: must<HTMLSpanElement>("detector-test-result"),
+  detectorFallback: must<HTMLInputElement>("detector-fallback"),
   targetLang: must<HTMLSelectElement>("target-lang"),
   sourceLang: must<HTMLSelectElement>("source-lang"),
   honorifics: must<HTMLSelectElement>("honorifics"),
@@ -491,6 +509,16 @@ function render(settings: Settings): void {
   );
   renderProviderRows(settings);
 
+  setValue(els.detectionMode, settings.detectionMode);
+  els.localDetectorFields.hidden = settings.detectionMode === "vlm";
+  fillSelect(
+    els.detectorModel,
+    DETECTOR_MODELS.map((id) => ({ value: id, label: DETECTOR_MODEL_LABELS[id] })),
+    settings.detectorModel,
+  );
+  setValue(els.detectorEndpoint, settings.detectorEndpoint);
+  els.detectorFallback.checked = settings.detectorFallbackToVlm;
+
   fillSelect(
     els.targetLang,
     languageOptions(settings.targetLang).map((o) => ({
@@ -534,6 +562,33 @@ function render(settings: Settings): void {
 function wireEvents(): void {
   els.provider.addEventListener("change", () => {
     void save({ provider: els.provider.value as ProviderId });
+  });
+  els.detectionMode.addEventListener("change", () => {
+    void save({ detectionMode: els.detectionMode.value as DetectionMode });
+  });
+  els.detectorModel.addEventListener("change", () => {
+    void save({ detectorModel: els.detectorModel.value as DetectorModelId });
+  });
+  els.detectorEndpoint.addEventListener("change", () => {
+    const normalized = normalizeDetectorUrl(els.detectorEndpoint.value);
+    if (!normalized) {
+      els.detectorEndpoint.setCustomValidity("Enter an http:// or https:// URL");
+      els.detectorEndpoint.reportValidity();
+      return;
+    }
+    els.detectorEndpoint.setCustomValidity("");
+    els.detectorTestResult.textContent = "";
+    els.detectorTestResult.className = "test-result";
+    void save({ detectorEndpoint: normalized });
+  });
+  els.detectorEndpoint.addEventListener("input", () =>
+    els.detectorEndpoint.setCustomValidity(""),
+  );
+  els.detectorFallback.addEventListener("change", () => {
+    void save({ detectorFallbackToVlm: els.detectorFallback.checked });
+  });
+  els.testDetector.addEventListener("click", () => {
+    void runDetectorTest();
   });
   els.targetLang.addEventListener("change", () => {
     void save({ targetLang: els.targetLang.value });
@@ -655,3 +710,24 @@ async function main(): Promise<void> {
 }
 
 void main().catch((err) => log.warn("options bootstrap failed", err));
+
+async function runDetectorTest(): Promise<void> {
+  const endpoint =
+    normalizeDetectorUrl(els.detectorEndpoint.value) ?? current.detectorEndpoint;
+  els.detectorTestResult.textContent = "Testing…";
+  els.detectorTestResult.className = "test-result";
+  els.testDetector.disabled = true;
+  try {
+    const res = await sendToBackground("testDetector", { endpoint });
+    els.detectorTestResult.textContent = res.ok
+      ? `✓ ${res.message}`
+      : `✗ ${res.message}`;
+    els.detectorTestResult.className = `test-result ${res.ok ? "ok" : "err"}`;
+  } catch (err) {
+    log.warn("detector health check failed", err);
+    els.detectorTestResult.textContent = "✗ Test failed — see console";
+    els.detectorTestResult.className = "test-result err";
+  } finally {
+    els.testDetector.disabled = false;
+  }
+}

@@ -24,12 +24,10 @@ import type { PxRect } from "./geometry";
 import { longestWord, maxWordFitPx, resolveFontSize, type Measure } from "./textFit";
 import {
   PADDING_RATIO,
-  fallbackRadius,
+  featheredFillStyle,
   hexLuma,
-  inscribedInnerRect,
   paddedInnerRect,
   pickTextStyle,
-  shapeToBoxPath,
   shrinkCentered,
   widenLabelRect,
 } from "./shapePath";
@@ -75,12 +73,27 @@ export function createShadowMeasurer(
 ): (boxW: number) => Measure {
   return (boxW: number): Measure =>
     (text: string, px: number): { w: number; h: number } => {
-      measureEl.style.width = `${boxW}px`;
+      // WHY max-content + nowrap for WORD_PROBE_WIDTH: setting `width: 100000px`
+      // on a block div makes `scrollWidth` always >= 100000, which caused
+      // maxWordFitPx to always return null and unconditionally trigger widening.
+      if (boxW >= WORD_PROBE_WIDTH) {
+        measureEl.style.width = "max-content";
+        measureEl.style.whiteSpace = "nowrap";
+        measureEl.style.wordBreak = "normal";
+      } else {
+        measureEl.style.width = `${boxW}px`;
+        measureEl.style.whiteSpace = "normal";
+        measureEl.style.wordBreak = "break-word";
+      }
       measureEl.style.fontFamily = font.family;
       measureEl.style.fontSize = `${px}px`;
       measureEl.style.lineHeight = "1.15";
       measureEl.textContent = text;
-      return { w: measureEl.scrollWidth, h: measureEl.scrollHeight };
+      const strokePad = font.stroke ? Math.max(2, Math.round(px * 0.16)) : 0;
+      return {
+        w: measureEl.scrollWidth + strokePad,
+        h: measureEl.scrollHeight + strokePad,
+      };
     };
 }
 
@@ -170,31 +183,15 @@ export function renderBubbleBox(
   // render is byte-identical to before.
   const drawRect = options.drawRect ?? rect;
 
-  // Phase 9 §4/§5: geometry mode. A traced shape yields a clip path for the fill
-  // and an inscribed text rect; a shape-less bubble/thought may take the ellipse
-  // fallback; everything else keeps the pre-Phase-9 rounded rect + padded box.
-  const path = region.shape
-    ? shapeToBoxPath(region.shape, region.bbox, drawRect.width, drawRect.height)
-    : null;
-  let boxRadius = "8px";
+  // Phase 12.1: feathered opacity fill replaces hard polygon clip-paths so
+  // bubble ink rims stay crisp without jagged flood-fill edges.
+  const feathered = featheredFillStyle(
+    region.kind,
+    drawRect.width / drawRect.height,
+  );
+  const boxRadius = feathered.borderRadius;
   let inner: PxRect = paddedInnerRect(drawRect.width, drawRect.height);
-  if (path) {
-    // WHY radius 0 with a shape: the box's rounded corners crop children via
-    // `overflow: hidden`, and a near-rectangular traced bubble legitimately
-    // reaches the box corners — only the shape may sculpt the fill.
-    boxRadius = "0px";
-    inner = inscribedInnerRect(region.shape, region.bbox, drawRect.width, drawRect.height);
-  } else if (
-    // Phase 9.1 §7: gate the ellipse fallback to SNAPPED regions. `fillColor` is
-    // set exactly when the snap accepted a blob, so it is a reliable "this bbox is
-    // tight" proxy (no new contract field) — a loose, UNSNAPPED provider box would
-    // paint a big white oval spilling over neighbours. Unsnapped bubble/thought
-    // boxes keep the pre-Phase-9 8 px rounded rect (small spill, soft corners —
-    // strictly less harm than an ellipse on a loose box).
-    region.fillColor !== undefined &&
-    fallbackRadius(region.kind, drawRect.width / drawRect.height) === "ellipse"
-  ) {
-    boxRadius = "50%";
+  if (boxRadius === "50%") {
     inner = shrinkCentered(inner, Math.SQRT1_2); // corners of a 1/√2 box touch the ellipse
   }
 
@@ -252,7 +249,14 @@ export function renderBubbleBox(
       zIndex: "1", // §6: below EVERY label (which sit at z-index 2) across all boxes
       pointerEvents: "none",
     } satisfies Partial<CSSStyleDeclaration>);
-    if (path) fill.style.clipPath = `path("${path}")`;
+    fill.style.setProperty("mask-image", feathered.maskImage);
+    fill.style.setProperty("-webkit-mask-image", feathered.maskImage);
+    if (feathered.maskComposite) {
+      fill.style.setProperty("mask-composite", feathered.maskComposite);
+    }
+    if (feathered.webkitMaskComposite) {
+      fill.style.setProperty("-webkit-mask-composite", feathered.webkitMaskComposite);
+    }
     box.appendChild(fill);
   }
 
@@ -278,7 +282,10 @@ export function renderBubbleBox(
   // widening means fragmentation is unavoidable at minPx, so accept it (undefined
   // cap → today's floor-and-crop). minSizePx stays the legibility floor throughout.
   if (cap === null) {
-    const widened = widenLabelRect(inner, drawRect.width, drawRect.height);
+    // Keep widened labels inside elliptical rims (0.78× width vs 0.88× for rects)
+    // so long words don't spill out over curved balloon corners.
+    const maxWidenRatio = boxRadius === "50%" ? 0.78 : undefined;
+    const widened = widenLabelRect(inner, drawRect.width, drawRect.height, maxWidenRatio);
     if (widened !== inner) {
       inner = widened;
       cap = maxWordFitPx(longest, inner.width, font.minSizePx, font.maxSizePx, probeMeasure);
@@ -326,34 +333,10 @@ export function renderBubbleBox(
     }
   }
 
-  if (path) {
-    // Phase 9.1 §5: a shaped bubble's inscribed rect is centered on the polygon
-    // CENTROID, which may be off the box center — so position the text at that
-    // rect EXPLICITLY (a wrapper at the inner rect that flex-centers the label)
-    // rather than relying on the box's flex centering. §6: z-index 2 keeps every
-    // label above every fill.
-    const textLayer = document.createElement("div");
-    Object.assign(textLayer.style, {
-      position: "absolute",
-      left: `${inner.left}px`,
-      top: `${inner.top}px`,
-      width: `${inner.width}px`,
-      height: `${inner.height}px`,
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "center",
-      zIndex: "2",
-      pointerEvents: "none",
-    } satisfies Partial<CSSStyleDeclaration>);
-    textLayer.appendChild(label);
-    box.appendChild(textLayer);
-  } else {
-    // No-shape paths (padded rect, ellipse): the inner rect is CENTERED in the box
-    // by construction, so the box's flex centering places the fixed-width label
-    // exactly inside it (unchanged). §6: z-index 2 keeps it above every fill.
-    label.style.position = "relative";
-    label.style.zIndex = "2";
-    box.appendChild(label);
-  }
+  // Inner rect is centered inside the box, so flex centering places the
+  // fixed-width label cleanly. §6: z-index 2 keeps every label above every fill.
+  label.style.position = "relative";
+  label.style.zIndex = "2";
+  box.appendChild(label);
   return box;
 }

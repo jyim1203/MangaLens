@@ -3,6 +3,7 @@ import {
   clampBoxToRect,
   computeSnapSize,
   offsetPolygonOutward,
+  sampleCenterFillColor,
   shouldSnapKind,
   snapAllRegions,
   snapRegionToBubble,
@@ -980,13 +981,52 @@ describe("bubbleSnap — confinement cascade (Phase 9.4 §2)", () => {
     expect(tight).toEqual(loose); // first pass accepts → identical result
   });
 
-  it("SNAP_VERSION is 4 (the cascade changes snap output; delivered via free re-snap)", () => {
-    expect(SNAP_VERSION).toBe(4);
+  it("SNAP_VERSION is 5 (Phase 12.1 interior color sampling + feathered fill; free re-snap)", () => {
+    expect(SNAP_VERSION).toBe(5);
   });
 
   it("is deterministic (same bitmap → same recovered box)", () => {
     expect(snapRegionToBubble(undersizedOffset(), OFFSET_BOX, { confineExpand: 1.0 })).toEqual(
       snapRegionToBubble(undersizedOffset(), OFFSET_BOX, { confineExpand: 1.0 }),
+    );
+  });
+});
+
+describe("bubbleSnap — Phase 12A pre-shaped regions & sampleCenterFillColor", () => {
+  it("snapAllRegions skips flood-fill for regions that already carry a polygon shape", () => {
+    const bmp = grayBitmap(100, 100, GRAY);
+    fillEllipse(bmp, 50, 50, 15, 15, WHITE);
+    const shaped = {
+      bbox: { x: 0.35, y: 0.35, w: 0.3, h: 0.3 },
+      kind: "bubble" as const,
+      shape: [
+        [0.35, 0.35],
+        [0.65, 0.35],
+        [0.5, 0.65],
+      ] as Array<[number, number]>,
+    };
+    const [res] = snapAllRegions(bmp, [shaped]);
+    expect(res).toBeNull();
+  });
+
+  it("sampleCenterFillColor snaps white/dark bubble interiors and resists center ink", () => {
+    const light = grayBitmap(100, 100, 250);
+    // Paint a small dark stroke right in the middle — median still picks white paper.
+    for (let y = 48; y <= 52; y++) {
+      for (let x = 48; x <= 52; x++) {
+        const idx = (y * 100 + x) * 4;
+        light.data[idx] = 0;
+        light.data[idx + 1] = 0;
+        light.data[idx + 2] = 0;
+      }
+    }
+    expect(sampleCenterFillColor(light, { x: 0.2, y: 0.2, w: 0.6, h: 0.6 })).toBe(
+      "#ffffff",
+    );
+
+    const dark = grayBitmap(100, 100, 6);
+    expect(sampleCenterFillColor(dark, { x: 0.2, y: 0.2, w: 0.6, h: 0.6 })).toBe(
+      "#000000",
     );
   });
 });

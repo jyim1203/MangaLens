@@ -17,6 +17,7 @@ import {
   honorificsValue,
   maskApiKey,
   modelPatch,
+  normalizeDetectorUrl,
   normalizeHostname,
   numericFieldPatch,
   numericFieldValue,
@@ -160,5 +161,18 @@ describe("optionsLogic — costRows (F17)", () => {
     expect(rows.map((r) => r.provider)).toEqual(["openai", "gemini"]);
     expect(rows[1]).toMatchObject({ provider: "gemini", images: 3 });
     expect(costRows({ byProvider: {}, totalEstCostUsd: 0, updatedAt: 0 })).toEqual([]);
+  });
+});
+
+describe("optionsLogic — normalizeDetectorUrl (Phase 12A)", () => {
+  it("normalizes valid http/https endpoints and rejects invalid ones", () => {
+    expect(normalizeDetectorUrl("http://127.0.0.1:8765/")).toBe(
+      "http://127.0.0.1:8765",
+    );
+    expect(normalizeDetectorUrl("https://localhost:9000")).toBe(
+      "https://localhost:9000",
+    );
+    expect(normalizeDetectorUrl("")).toBeNull();
+    expect(normalizeDetectorUrl("ftp://127.0.0.1:8765")).toBeNull();
   });
 });

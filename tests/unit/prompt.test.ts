@@ -2,15 +2,20 @@ import { describe, expect, it } from "vitest";
 import {
   REGION_SUFFIX,
   buildBatchUserText,
+  buildCropSystemPrompt,
+  buildCropUserText,
   buildPromptContext,
   buildSystemPrompt,
   buildUserText,
   languageName,
   toAnthropicBatchSchema,
+  toAnthropicCropToolSchema,
   toAnthropicToolSchema,
   toGeminiBatchSchema,
+  toGeminiCropSchema,
   toGeminiSchema,
   toOpenAiBatchSchema,
+  toOpenAiStrictCropSchema,
   toOpenAiStrictSchema,
 } from "../../src/background/providers/prompt";
 import type { ProviderSettings } from "../../src/shared/types";
@@ -197,5 +202,40 @@ describe("prompt — batch schema dialects (§4.2)", () => {
           ?.description ?? "";
       expect(desc).toContain("[x_min, y_min, x_max, y_max]");
     }
+  });
+});
+
+describe("prompt — Phase 12A crop schemas & prompts", () => {
+  it("crop schemas omit bbox and satisfy each provider dialect", () => {
+    const gemini = toGeminiCropSchema();
+    expect(JSON.stringify(gemini)).not.toContain("additionalProperties");
+    expect(JSON.stringify(gemini)).not.toContain('"bbox"');
+
+    const openai = toOpenAiStrictCropSchema();
+    const item = openai.properties?.items?.items;
+    expect(item?.required).toContain("kind");
+    expect(item?.properties?.kind?.enum).toContain("none");
+    expect(item?.properties?.index?.minimum).toBeUndefined();
+
+    const anthropic = toAnthropicCropToolSchema();
+    expect(anthropic.additionalProperties).toBe(false);
+    expect(anthropic.properties?.items?.items?.required).toContain("index");
+  });
+
+  it("fills slots and references numbered cells + optional context overview", () => {
+    const ctx = buildPromptContext(settings({ sourceLangHint: "ja" }));
+    const sys = buildCropSystemPrompt(ctx);
+    expect(sys).not.toMatch(/\{\{|\}\}/);
+    expect(sys).toContain("English (en)");
+    expect(sys).toContain("Preserve Japanese/Korean honorifics");
+
+    const user = buildCropUserText(ctx, [1, 2, 3], { hasContext: true });
+    expect(user).toContain("[1] through [3]");
+    expect(user).toContain("Japanese");
+    expect(user).toContain("Image 2 is a full-page overview");
+
+    const repair = buildCropUserText(ctx, [4], { repair: true });
+    expect(repair).toContain("[4]");
+    expect(repair).toContain("not valid JSON");
   });
 });

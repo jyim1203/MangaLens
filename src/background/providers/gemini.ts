@@ -16,7 +16,11 @@ import {
   type ProviderOutput,
   type ProviderRequest,
 } from "./ProviderBase";
-import { toGeminiBatchSchema, toGeminiSchema } from "./prompt";
+import {
+  toGeminiBatchSchema,
+  toGeminiCropSchema,
+  toGeminiSchema,
+} from "./prompt";
 
 /** Base for the Generative Language API. */
 export const GEMINI_BASE_URL =
@@ -96,7 +100,10 @@ export class GeminiProvider extends ProviderBase {
         // model moves to a 2.5+ generation.
         maxOutputTokens: MAX_OUTPUT_TOKENS,
         responseMimeType: "application/json",
-        responseSchema: toGeminiBatchSchema(),
+        responseSchema:
+          ctx.schemaVariant === "crop"
+            ? toGeminiCropSchema()
+            : toGeminiBatchSchema(),
       },
     };
 

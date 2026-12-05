@@ -168,6 +168,39 @@ describe("gate — computeGateAction (enable-gate reducer)", () => {
       computeGateAction({ active: true, settings: prev }, next, HOST),
     ).toBe("no-op");
   });
+
+  it("re-requests when detectionMode or active detectorModel changes, ignores detectorModel while in vlm mode", () => {
+    const vlmYolo = s({
+      enabled: true,
+      detectionMode: "vlm",
+      detectorModel: "yolo-bubble",
+    });
+    const vlmCtd = s({
+      enabled: true,
+      detectionMode: "vlm",
+      detectorModel: "comic-text-detector",
+    });
+    expect(
+      computeGateAction({ active: true, settings: vlmYolo }, vlmCtd, HOST),
+    ).toBe("no-op");
+
+    const localYolo = s({
+      enabled: true,
+      detectionMode: "local-server",
+      detectorModel: "yolo-bubble",
+    });
+    const localCtd = s({
+      enabled: true,
+      detectionMode: "local-server",
+      detectorModel: "comic-text-detector",
+    });
+    expect(
+      computeGateAction({ active: true, settings: vlmYolo }, localYolo, HOST),
+    ).toBe("re-request");
+    expect(
+      computeGateAction({ active: true, settings: localYolo }, localCtd, HOST),
+    ).toBe("re-request");
+  });
 });
 
 describe("gate — activeAfter", () => {

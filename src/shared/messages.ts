@@ -26,6 +26,14 @@ import type {
 
 const log = createLogger("messages");
 
+/** Result of pinging the local detector server's `/health` endpoint (Phase 12A). */
+export interface TestDetectorResult {
+  ok: boolean;
+  message: string;
+  models?: Record<string, boolean>;
+  providers?: string[];
+}
+
 /** Result of a "test this API key" ping from the options page (§7.6). */
 export interface TestKeyResult {
   ok: boolean;
@@ -222,6 +230,12 @@ export interface MessageMap {
   testApiKey: {
     request: { provider: ProviderId; apiKey: string; customEndpoint?: string };
     response: TestKeyResult;
+  };
+
+  /** Ping the local detector server `/health` endpoint (options "Test" button, Phase 12A). */
+  testDetector: {
+    request: { endpoint: string };
+    response: TestDetectorResult;
   };
 
   /**

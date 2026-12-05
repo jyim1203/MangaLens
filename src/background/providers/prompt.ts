@@ -193,6 +193,83 @@ export function toAnthropicBatchSchema(): JsonSchema {
   return toBatchSchema(toAnthropicToolSchema(), true);
 }
 
+// --- Phase 12A crop-sheet schema & prompt (hybrid local detection) ----------
+
+/**
+ * Canonical schema for translating numbered bubble/text crops (`[1]`, `[2]`, …).
+ * No `bbox` field — geometry comes from the local {@link Detector}.
+ */
+export const CROP_CANONICAL_SCHEMA: JsonSchema = {
+  type: "object",
+  required: ["source_lang", "items"],
+  additionalProperties: false,
+  properties: {
+    source_lang: {
+      type: "string",
+      description:
+        "ISO 639-1 code of the dominant text language across the crops, e.g. 'ja', 'ko', 'zh', 'en'. Use 'und' if no legible text found.",
+    },
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        required: ["index", "original", "translated", "is_sfx"],
+        additionalProperties: false,
+        properties: {
+          index: {
+            type: "integer",
+            minimum: 1,
+            description: "The 1-based [N] number shown above the crop cell.",
+          },
+          original: {
+            type: "string",
+            description:
+              "Transcribed source text, exactly as written (keep original script).",
+          },
+          translated: {
+            type: "string",
+            description: "Translation into the target language.",
+          },
+          is_sfx: {
+            type: "boolean",
+            description:
+              "true for onomatopoeia / sound effects drawn as art rather than bubble dialogue.",
+          },
+          kind: {
+            type: "string",
+            enum: ["bubble", "caption", "sfx", "sign", "thought"],
+            description: "Region type. Optional but preferred.",
+          },
+        },
+      },
+    },
+  },
+};
+
+/** Gemini `responseSchema` for crop-sheet translation (strips `additionalProperties`). */
+export function toGeminiCropSchema(): JsonSchema {
+  const schema = cloneSchema(CROP_CANONICAL_SCHEMA);
+  stripKeys(schema, ["additionalProperties"]);
+  return schema;
+}
+
+/** OpenAI strict `json_schema` for crop-sheet translation. */
+export function toOpenAiStrictCropSchema(): JsonSchema {
+  const schema = cloneSchema(CROP_CANONICAL_SCHEMA);
+  stripKeys(schema, ["minimum", "maximum", "minItems", "maxItems"]);
+  const item = schema.properties?.items?.items;
+  if (item?.properties?.kind?.enum) {
+    item.properties.kind.enum = [...item.properties.kind.enum, "none"];
+    item.required = [...(item.required ?? []), "kind"];
+  }
+  return schema;
+}
+
+/** Anthropic tool `input_schema` for crop-sheet translation. */
+export function toAnthropicCropToolSchema(): JsonSchema {
+  return cloneSchema(CROP_CANONICAL_SCHEMA);
+}
+
 // --- System prompt (PROMPTS.md §3) -----------------------------------------
 
 /**
@@ -376,6 +453,76 @@ export function buildBatchUserText(
     `Return one JSON object with a top-level "pages" array of length ${n}; ` +
     `pages[i] corresponds to image i (0-indexed) and follows the single-page schema ` +
     `(source_lang + regions). Bboxes are relative to that page's own dimensions.`;
+  if (options.repair) {
+    text +=
+      "\nYour previous output was not valid JSON. Return only the JSON object.";
+  }
+  return text;
+}
+
+/**
+ * System prompt for Phase 12A crop-sheet translation (local detector provides
+ * bounding boxes; the VLM only transcribes and translates numbered crops).
+ */
+export const CROP_SYSTEM_PROMPT_TEMPLATE = `You are a professional manga and comic translation engine.
+You receive a numbered collage image of cropped text regions ([1], [2], ...) extracted from a comic/manga page (and optionally a small second overview image of the full page for speaker and scene context).
+
+For EVERY numbered cell in the collage image, you must:
+1. Read the [N] label in the dark header bar above that crop.
+2. Transcribe the text inside that crop exactly as written in its original script.
+3. Translate it into {{target_lang_name}} ({{target_lang_code}}).
+
+TRANSCRIPTION RULES:
+- Preserve the original script exactly (kanji/kana/hangul/etc.). Do not romanize.
+- Vertical Japanese text reads top-to-bottom, columns right-to-left. Transcribe it in natural reading order as a single string.
+- Join multi-line bubble text with a single space (or no space for Japanese/Chinese).
+- If a cell contains no legible text or is just artwork/noise, omit it or set original to "".
+- If a second overview image is attached, use it ONLY for speaker/scene context — do NOT create items for text outside the numbered [N] cells.
+
+TRANSLATION RULES:
+- Translate meaning and tone, not words. Dialogue must sound like natural spoken {{target_lang_name}}.
+- Match register: casual speech stays casual, formal stays formal, shouting stays punchy.
+- {{honorifics_rule}}
+- Keep character names romanized consistently; do not translate names.
+- Sound effects: give a short natural equivalent (e.g. ドドド → "RUMBLE"), set is_sfx to true.
+- Numbers, ellipses, and interrobangs carry over naturally ("!?", "...").
+- Never add translator notes, explanations, or content not present in the source.
+
+OUTPUT:
+- Return ONLY the JSON described by the schema. No markdown fences, no commentary, no keys beyond the schema.`;
+
+/** Fill {@link CROP_SYSTEM_PROMPT_TEMPLATE} for a crop-sheet request. */
+export function buildCropSystemPrompt(ctx: PromptContext): string {
+  return fillTemplate(CROP_SYSTEM_PROMPT_TEMPLATE, {
+    target_lang_name: ctx.targetLangName,
+    target_lang_code: ctx.targetLangCode,
+    honorifics_rule: HONORIFICS_RULE[ctx.preserveHonorifics ? "keep" : "localize"],
+  });
+}
+
+/**
+ * Build the user message for a crop-sheet translation request.
+ *
+ * @param ctx resolved prompt context.
+ * @param indices 1-based cell indices shown in image 1 (e.g. `[1, 2, ..., 16]`).
+ * @param options `hasContext` notes that image 2 is a full-page overview;
+ *   `repair` appends the JSON-only nudge.
+ */
+export function buildCropUserText(
+  ctx: PromptContext,
+  indices: readonly number[],
+  options: { hasContext?: boolean; repair?: boolean } = {},
+): string {
+  const sourceHint = ctx.sourceLangName
+    ? ` The source language is ${ctx.sourceLangName}.`
+    : "";
+  const first = indices[0] ?? 1;
+  const last = indices[indices.length - 1] ?? first;
+  const range = first === last ? `[${first}]` : `[${first}] through [${last}]`;
+  const contextLine = options.hasContext
+    ? " Image 2 is a full-page overview for visual/speaker context only."
+    : "";
+  let text = `Translate numbered regions ${range} in image 1 to ${ctx.targetLangName}.${sourceHint}${contextLine}`;
   if (options.repair) {
     text +=
       "\nYour previous output was not valid JSON. Return only the JSON object.";

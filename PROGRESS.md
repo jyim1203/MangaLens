@@ -3854,3 +3854,61 @@ click makes a real provider call rather than replaying the 10-minute negative; a
 badge click never page-forwards the reader; and correcting a wrong API key clears
 badges and re-translates automatically via the gate's `re-request` (no click) —
 that long-standing path has never been confirmed live either.
+
+## Phase 12A summary — repo cleanup + hybrid local detection + VLM crop pipeline
+
+Built from `docs/PHASE-12-HANDOFF.md` (which also records the Phase B / Phase 13
+`onnxruntime-web` roadmap so Phase A interfaces drop straight into it).
+
+**Repo cleanup (§0).** Disabled the Phase 10.1 unconditional console telemetry
+(`SNAP_STATS = false` in `bubbleSnap.ts`) and added `"endOfLine": "auto"` to
+`.prettierrc.json` for Windows CRLF tolerance.
+
+**Shared contracts, settings & cache isolation.** `shared/types.ts` adds
+`DetectionMode` (`"vlm" | "local-server" | "browser-onnx"`), `DetectorModelId`
+(`"yolo-bubble" | "comic-text-detector"`), and `DetectedRegion`. `shared/settings.ts`
+adds `detectionMode` (default `"vlm"`), `detectorModel` (default `"yolo-bubble"`),
+`detectorEndpoint` (`http://127.0.0.1:8765`), and `detectorFallbackToVlm` (`true`).
+`shared/constants.ts` adds `CROP_PROMPT_VERSION = 1` and labels. `cache.ts`
+`buildCacheKey` keeps the 8-segment `"vlm"` key byte-identical (zero churn for
+existing cached translations) and appends `|det:{mode}:{model}:cp{ver}` when
+non-VLM. `content/gate.ts` includes active detection mode/model/endpoint in
+`translationSignature` so flipping toggles re-requests open tabs while leaving
+unused detector settings a no-op.
+
+**Detector + crop packer + crop translation.**
+- `background/detector.ts`: pure `sanitizeDetections`, `sortDetections` (RTL/LTR
+  reading bands), `dedupeDetections`, `remapDetectionFromTile`,
+  `normalizeDetectorEndpoint`, plus `LocalServerDetector` (`POST /detect`) and
+  `testDetectorHealth` (`GET /health`). Network/timeout failures raise
+  `DetectorUnavailableError` so `translateHybridPrepared` falls back cleanly to
+  `"vlm"` when enabled.
+- `background/cropPacker.ts`: pure `planCropSheets` shelf-packer (`[1]..[N]`
+  numbered cells, padded crops, `minCellWidth` centering, `maxCropsPerSheet`
+  splitting) + `OffscreenCanvas` `renderCropSheets` and `renderContextThumbnail`.
+- `providers/prompt.ts` & `providers/ProviderBase.ts` (+ Gemini/OpenAI/Anthropic
+  adapters): `CROP_CANONICAL_SCHEMA`, dialect converters, `CROP_SYSTEM_PROMPT_TEMPLATE`,
+  `buildCropUserText`, `validateCropShape`/`sanitizeCrops`, and
+  `ProviderBase.translateCrops` reusing `buildBatchRequest` (`schemaVariant: "crop"`),
+  rate-limit/network backoff, 400 downgrade, and one-shot repair retry.
+- `background/bubbleSnap.ts`: pre-shaped detections (`shape` from YOLO
+  segmentation) skip flood-fill in `snapAllRegions` and pick up median paper
+  `fillColor` via `sampleCenterFillColor`.
+- `background/translateHandlers.ts`: `assembleHybridPage` (pure) and
+  `translateHybridPrepared` (native-res detect for normal pages, per-tile detect +
+  remap for long strips, 0-region short-circuit at $0 VLM cost, crop-sheet calls,
+  snap polish) + `testDetector` router handler.
+
+**Options UI & local server.** `options/index.html`, `options/main.ts`, and
+`options/optionsLogic.ts` add the "Region detection" section with the Detection
+mode toggle, Local model selector (`yolo-bubble` / `comic-text-detector`),
+server URL + Test button, and offline fallback toggle (`browser-onnx` shown
+disabled as Phase B). `tools/detector-server/` provides `server.py` (FastAPI +
+ONNX Runtime supporting both YOLO detect/seg and `comic-text-detector`),
+`requirements.txt`, and `README.md`.
+
+**Verification.** `npm run check` green (`tsc --noEmit`, `eslint .`, **61 test
+files / 956 unit tests** passing), `npm run build` clean, `npm run lint:ext`
+**0/0/0**, and `python -m py_compile tools/detector-server/server.py` clean.
+`npm run test:e2e` was not run outside the sandbox; live test with real ONNX
+weights + API key is ready for user testing.

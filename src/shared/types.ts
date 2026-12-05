@@ -225,3 +225,35 @@ export type ProviderErrorKind =
   | "aborted"
   | "refusal"
   | "unknown";
+
+/**
+ * How text/bubble locations are detected (Phase 12A/B):
+ *  - `vlm` — single-shot vision LLM detects bboxes + translates in one call.
+ *  - `local-server` — local HTTP/ONNX detector finds regions; VLM translates crops.
+ *  - `browser-onnx` — in-browser ONNX detector (Phase 12B/13, reserved).
+ */
+export type DetectionMode = "vlm" | "local-server" | "browser-onnx";
+
+/** Which local detector architecture runs when `detectionMode !== "vlm"`. */
+export type DetectorModelId = "yolo-bubble" | "comic-text-detector";
+
+/** All local detector model ids, in UI display order. */
+export const DETECTOR_MODELS: readonly DetectorModelId[] = [
+  "yolo-bubble",
+  "comic-text-detector",
+] as const;
+
+/**
+ * One region produced by a local {@link import("../background/detector").Detector}
+ * before crop packing and VLM translation (Phase 12A). Coordinates are
+ * normalized 0–1 relative to the ORIGINAL image dimensions (rule 5).
+ */
+export interface DetectedRegion {
+  bbox: BBox;
+  /** Optional segmentation polygon in normalized [x, y] full-image coords. */
+  shape?: Array<[number, number]>;
+  /** Region classification from the detector, if available. */
+  kind?: RegionKind;
+  /** Detector confidence 0–1. */
+  confidence?: number;
+}

@@ -19,7 +19,11 @@ import {
   type ProviderOutput,
   type ProviderRequest,
 } from "./ProviderBase";
-import { toOpenAiBatchSchema, toOpenAiStrictSchema } from "./prompt";
+import {
+  toOpenAiBatchSchema,
+  toOpenAiStrictCropSchema,
+  toOpenAiStrictSchema,
+} from "./prompt";
 import {
   getEndpointMode,
   isSamplingRejected,
@@ -117,7 +121,10 @@ export class OpenAiProvider extends ProviderBase {
   }
 
   protected override buildBatchRequest(ctx: BatchBuildContext): ProviderRequest {
-    const schema = toOpenAiBatchSchema();
+    const schema =
+      ctx.schemaVariant === "crop"
+        ? toOpenAiStrictCropSchema()
+        : toOpenAiBatchSchema();
     // Same per-endpoint downgrade memo as the single-page path (§5.2).
     const mode = getEndpointMode(this.baseUrl) ?? ctx.mode;
     const system =

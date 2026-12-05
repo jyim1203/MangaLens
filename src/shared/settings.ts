@@ -11,9 +11,15 @@
  * {@link saveSettings} are thin storage wrappers.
  */
 import browser from "webextension-polyfill";
+import { DEFAULT_DETECTOR_ENDPOINT } from "./constants";
 import { isPlainObject } from "./guards";
 import type { LogLevel } from "./log";
-import type { ProviderId, ProviderSettings } from "./types";
+import type {
+  DetectionMode,
+  DetectorModelId,
+  ProviderId,
+  ProviderSettings,
+} from "./types";
 import { PROVIDER_IDS } from "./types";
 
 /** storage.local key holding the settings blob. */
@@ -151,6 +157,16 @@ export interface Settings {
   readingDirection: "rtl" | "ltr" | "auto";
   /** Hidden debug knob for the leveled logger. */
   logLevel?: LogLevel;
+
+  // --- Hybrid detection (Phase 12A/B) ---
+  /** Where region detection runs: VLM single-shot, local HTTP server, or in-browser ONNX. */
+  detectionMode: DetectionMode;
+  /** Local detector architecture used when `detectionMode !== "vlm"`. */
+  detectorModel: DetectorModelId;
+  /** Base URL for the local detector server when `detectionMode === "local-server"`. */
+  detectorEndpoint: string;
+  /** When true, fall back to `"vlm"` single-shot if `local-server` is unreachable. */
+  detectorFallbackToVlm: boolean;
 }
 
 /**
@@ -180,7 +196,7 @@ export const DEFAULT_SETTINGS: Settings = {
     sizeMode: "auto",
     fixedSizePx: 16,
     minSizePx: 10,
-    maxSizePx: 28,
+    maxSizePx: 22,
     color: "#111111",
     stroke: true,
     strokeColor: "#ffffff",
@@ -196,6 +212,11 @@ export const DEFAULT_SETTINGS: Settings = {
   cacheCapMb: 200,
 
   readingDirection: "auto",
+
+  detectionMode: "vlm",
+  detectorModel: "yolo-bubble",
+  detectorEndpoint: DEFAULT_DETECTOR_ENDPOINT,
+  detectorFallbackToVlm: true,
 };
 
 /**

@@ -225,3 +225,19 @@ export function costRows(stats: CostStats): CostRow[] {
   }
   return rows;
 }
+
+/**
+ * Validate and normalize a local detector server URL entered in Options.
+ * Returns `null` for invalid or non-http(s) URLs.
+ */
+export function normalizeDetectorUrl(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return url.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}

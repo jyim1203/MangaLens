@@ -7,6 +7,7 @@ import { fakeBrowser } from "@webext-core/fake-browser";
 vi.mock("webextension-polyfill", () => ({ default: fakeBrowser }));
 
 import {
+  assembleHybridPage,
   callWithRateGate,
   classifyCancel,
   createTranslateHandlers,
@@ -351,5 +352,78 @@ describe("translateHandlers — getTranslationQueue (§3 live concurrency)", () 
     // Raising it back to 6 starts the queued job immediately (live).
     getTranslationQueue(6);
     expect(q2.running).toBe(3);
+  });
+});
+
+describe("translateHandlers — assembleHybridPage (Phase 12A)", () => {
+  it("maps numbered crop translations back onto detected bboxes/shapes and drops empty cells", () => {
+    const detections = [
+      {
+        bbox: { x: 0.6, y: 0.1, w: 0.2, h: 0.2 },
+        shape: [
+          [0.6, 0.1],
+          [0.8, 0.1],
+          [0.7, 0.3],
+        ] as Array<[number, number]>,
+        kind: "bubble" as const,
+        confidence: 0.9,
+      },
+      {
+        bbox: { x: 0.1, y: 0.2, w: 0.15, h: 0.1 },
+        kind: "bubble" as const,
+      },
+      {
+        bbox: { x: 0.3, y: 0.5, w: 0.2, h: 0.1 },
+        kind: "caption" as const,
+      },
+    ];
+
+    const pageOut = assembleHybridPage(
+      detections,
+      [
+        {
+          sourceLang: "ja",
+          tokensIn: 100,
+          tokensOut: 30,
+          items: new Map([
+            [
+              1,
+              {
+                index: 1,
+                original: "おはよう",
+                translated: "Morning",
+                isSfx: false,
+                kind: "bubble",
+              },
+            ],
+            // Index 2 omitted (no legible text in cell 2)
+            [
+              3,
+              {
+                index: 3,
+                original: "その頃",
+                translated: "Meanwhile",
+                isSfx: false,
+              },
+            ],
+          ]),
+        },
+      ],
+      {
+        imageHash: "hash-1",
+        targetLang: "en",
+        model: "gemini-2.0-flash",
+        provider: "gemini",
+      },
+    );
+
+    expect(pageOut.sourceLang).toBe("ja");
+    expect(pageOut.tokensIn).toBe(100);
+    expect(pageOut.tokensOut).toBe(30);
+    expect(pageOut.regions).toHaveLength(2);
+    expect(pageOut.regions[0]!.shape).toHaveLength(3);
+    expect(pageOut.regions[0]!.translated).toBe("Morning");
+    expect(pageOut.regions[1]!.kind).toBe("caption"); // preserves detector kind
+    expect(pageOut.regions[1]!.translated).toBe("Meanwhile");
   });
 });

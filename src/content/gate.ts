@@ -67,6 +67,9 @@ function translationSignature(s: Settings): string {
     p.readingDirection,
     p.preserveHonorifics,
     p.apiKey,
+    s.detectionMode,
+    s.detectionMode !== "vlm" ? s.detectorModel : "",
+    s.detectionMode === "local-server" ? s.detectorEndpoint : "",
   ]);
 }
 

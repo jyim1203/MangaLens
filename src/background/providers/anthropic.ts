@@ -22,7 +22,11 @@ import {
   type ProviderRequest,
 } from "./ProviderBase";
 import { isSamplingRejected, learnSamplingRejected } from "../endpointModes";
-import { toAnthropicBatchSchema, toAnthropicToolSchema } from "./prompt";
+import {
+  toAnthropicBatchSchema,
+  toAnthropicCropToolSchema,
+  toAnthropicToolSchema,
+} from "./prompt";
 
 /** Messages API endpoint. */
 export const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
@@ -128,8 +132,13 @@ export class AnthropicProvider extends ProviderBase {
         {
           name: TOOL_NAME,
           description:
-            "Emit the detected text regions for every page, with transcription and translation.",
-          input_schema: toAnthropicBatchSchema(),
+            ctx.schemaVariant === "crop"
+              ? "Emit the transcribed and translated text for each numbered crop cell."
+              : "Emit the detected text regions for every page, with transcription and translation.",
+          input_schema:
+            ctx.schemaVariant === "crop"
+              ? toAnthropicCropToolSchema()
+              : toAnthropicBatchSchema(),
         },
       ],
       tool_choice: { type: "tool", name: TOOL_NAME },

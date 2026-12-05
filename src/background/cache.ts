@@ -22,6 +22,8 @@ import { openDB, type DBSchema, type IDBPDatabase } from "idb";
 import { CACHE_VERSION } from "../shared/constants";
 import { createLogger } from "../shared/log";
 import type {
+  DetectionMode,
+  DetectorModelId,
   PageTranslation,
   ProviderErrorKind,
   ProviderId,
@@ -119,6 +121,14 @@ export interface CacheKeyParts {
   /** Pinned source-language hint (PROMPTS §4/§7); absent encodes as `-`. */
   sourceLangHint?: string;
   promptVersion: number;
+  /**
+   * Phase 12A: when detection is NOT `"vlm"` (e.g. `"local-server"` / `"browser-onnx"`),
+   * fold detector mode + model + crop prompt version into the key so toggling
+   * between detectors never collides with or invalidates `"vlm"` entries.
+   */
+  detectionMode?: DetectionMode;
+  detectorModel?: DetectorModelId;
+  cropPromptVersion?: number;
 }
 
 /**
@@ -144,8 +154,10 @@ export function buildCacheKey(parts: CacheKeyParts): string {
   const enc = encodeURIComponent;
   const honorifics = parts.preserveHonorifics ? "1" : "0";
   const hint = parts.sourceLangHint ? enc(parts.sourceLangHint) : "-";
-  // Format: {provider}|{imageHash}|{targetLang}|{model}|h{0|1}|d{dir}|s{hint|-}|p{ver}
-  return [
+  // Format: {provider}|{imageHash}|{targetLang}|{model}|h{0|1}|d{dir}|s{hint|-}|p{ver}[|det:{mode}:{model}:cp{ver}]
+  // WHY only append `det:...` when non-VLM: keeps the 8-segment `"vlm"` key
+  // byte-identical so existing single-shot cache entries never churn.
+  const segments = [
     parts.provider,
     parts.imageHash,
     enc(parts.targetLang),
@@ -154,7 +166,13 @@ export function buildCacheKey(parts: CacheKeyParts): string {
     `d${parts.readingDirection}`,
     `s${hint}`,
     `p${parts.promptVersion}`,
-  ].join("|");
+  ];
+  if (parts.detectionMode && parts.detectionMode !== "vlm") {
+    segments.push(
+      `det:${parts.detectionMode}:${parts.detectorModel ?? "yolo-bubble"}:cp${parts.cropPromptVersion ?? 1}`,
+    );
+  }
+  return segments.join("|");
 }
 
 /**

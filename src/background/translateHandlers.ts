@@ -25,7 +25,7 @@
  *  - Successful pages are cached and their token usage recorded (F17); a
  *    deterministic failure (`malformed`/`refusal`) is negatively cached.
  */
-import { PROMPT_VERSION } from "../shared/constants";
+import { CROP_PROMPT_VERSION, PROMPT_VERSION } from "../shared/constants";
 import { createLogger } from "../shared/log";
 import type { MessageHandlers, TranslatePageResult } from "../shared/messages";
 import {
@@ -34,9 +34,11 @@ import {
   type Settings,
 } from "../shared/settings";
 import type {
+  DetectedRegion,
   PageTranslation,
   ProviderSettings,
   TranslateJob,
+  TranslatedRegion,
 } from "../shared/types";
 import type browser from "webextension-polyfill";
 import {
@@ -50,6 +52,17 @@ import {
 } from "./cache";
 import { snapPageRegions, SNAP_VERSION } from "./bubbleSnap";
 import { coalesce } from "./coalesce";
+import { renderContextThumbnail, renderCropSheets } from "./cropPacker";
+import {
+  DetectorError,
+  DetectorUnavailableError,
+  LocalServerDetector,
+  dedupeDetections,
+  padTightDetections,
+  remapDetectionFromTile,
+  sortDetections,
+  testDetectorHealth,
+} from "./detector";
 import { createSharedAbort, type SharedAbort } from "./sharedAbort";
 import { isAbortError } from "../shared/guards";
 import { recordUsage, usageFromPage } from "./costTracker";
@@ -57,7 +70,12 @@ import { ImageFetchError, fetchImageBytes } from "./imageFetcher";
 import { sha256Hex } from "./hash";
 import { dedupeRegions, prepareImage, type PreparedImage } from "./imagePrep";
 import { PriorityQueue } from "./queue";
-import { ProviderError } from "./providers/ProviderBase";
+import {
+  ProviderError,
+  dedupeIdentical,
+  type CropItemTranslation,
+  type CropSheetResult,
+} from "./providers/ProviderBase";
 import { createProvider, resolveEffectiveModel } from "./providers/factory";
 import { loadEndpointModes, loadSamplingMemo } from "./endpointModes";
 import { createRateGate, type RateGate } from "./rateGate";
@@ -551,6 +569,189 @@ async function translateTiles(
   return { page: snapped, rawPage: merged, providerCalls: prepared.tiles.length };
 }
 
+/**
+ * Pure assembly step for Phase 12A hybrid detection: combine the local
+ * detector's normalized regions with the VLM's crop-sheet translations.
+ * Regions whose numbered cell produced no legible text are omitted.
+ */
+export function assembleHybridPage(
+  detections: readonly DetectedRegion[],
+  cropResults: readonly CropSheetResult[],
+  meta: {
+    imageHash: string;
+    targetLang: string;
+    model: string;
+    provider: ProviderSettings["provider"];
+  },
+): PageTranslation {
+  const byIndex = new Map<number, CropItemTranslation>();
+  for (const sheet of cropResults) {
+    for (const [idx, item] of sheet.items) {
+      if (!byIndex.has(idx)) byIndex.set(idx, item);
+    }
+  }
+
+  const regions: TranslatedRegion[] = [];
+  for (let i = 0; i < detections.length; i++) {
+    const det = detections[i]!;
+    const item = byIndex.get(i + 1);
+    if (!item) continue;
+    regions.push({
+      bbox: det.bbox,
+      ...(det.shape ? { shape: det.shape } : {}),
+      original: item.original,
+      translated: item.translated,
+      isSfx: item.isSfx,
+      kind: item.kind ?? det.kind,
+      ...(det.confidence !== undefined ? { confidence: det.confidence } : {}),
+    });
+  }
+
+  const sourceLang =
+    cropResults.find((r) => r.sourceLang && r.sourceLang !== "und")?.sourceLang ??
+    cropResults[0]?.sourceLang ??
+    "und";
+
+  return {
+    imageHash: meta.imageHash,
+    sourceLang,
+    targetLang: meta.targetLang,
+    regions: dedupeIdentical(regions),
+    model: meta.model,
+    provider: meta.provider,
+    tokensIn: sumDefined(cropResults.map((r) => r.tokensIn)),
+    tokensOut: sumDefined(cropResults.map((r) => r.tokensOut)),
+    createdAt: Date.now(),
+  };
+}
+
+/**
+ * Phase 12A hybrid pipeline: local detector → crop packer → VLM crop-sheet
+ * translation → snap/fill polish. Falls back to {@link translatePrepared} on
+ * {@link DetectorUnavailableError} when `settings.detectorFallbackToVlm` is on.
+ */
+async function translateHybridPrepared(
+  blob: Blob,
+  pageHash: string,
+  settings: Settings,
+  providerSettings: ProviderSettings,
+  signal: AbortSignal,
+): Promise<TranslateOutcome> {
+  if (settings.detectionMode === "browser-onnx") {
+    const err = new DetectorUnavailableError(
+      "In-browser ONNX detection is planned for Phase B and not yet available",
+    );
+    if (settings.detectorFallbackToVlm) {
+      log.warn("browser-onnx not yet available; falling back to VLM single-shot");
+      return translatePrepared(blob, pageHash, settings, providerSettings, signal);
+    }
+    throw err;
+  }
+
+  const detector = new LocalServerDetector(settings.detectorEndpoint, {
+    readingDirection: settings.readingDirection,
+  });
+
+  // Use prepareImage only to detect/slice long webtoon strips; normal pages go
+  // to the local detector at full native resolution for sharp bubble outlines.
+  const prepared = await prepareImage(blob, {
+    maxEdgePx: settings.maxImageEdgePx,
+    jpegQuality: Math.max(0.85, settings.jpegQuality),
+  });
+
+  let detections: DetectedRegion[];
+  try {
+    if (!prepared.tiled || prepared.tiles.length <= 1) {
+      detections = await detector.detect(blob, settings.detectorModel, signal);
+    } else {
+      const tileDets = await Promise.all(
+        prepared.tiles.map(async (tile) => {
+          const raw = await detector.detect(
+            tile.blob,
+            settings.detectorModel,
+            signal,
+          );
+          return raw.map((d) => remapDetectionFromTile(d, tile.offset));
+        }),
+      );
+      detections = sortDetections(
+        dedupeDetections(tileDets.flat(), 0.5),
+        settings.readingDirection,
+      );
+    }
+  } catch (err) {
+    if (err instanceof DetectorUnavailableError && settings.detectorFallbackToVlm) {
+      log.warn("local detector unavailable — falling back to VLM single-shot", err);
+      return translatePrepared(blob, pageHash, settings, providerSettings, signal);
+    }
+    throw err;
+  }
+
+  if (settings.detectorModel === "comic-text-detector") {
+    // CTD tightly bounds text strokes rather than the bubble perimeter; expand
+    // bubbles into surrounding white paper (neighbor-clamped) so feathered fills
+    // cover outer letters without colliding with adjacent lobes.
+    detections = padTightDetections(detections);
+  }
+
+  const model = resolveEffectiveModel(providerSettings);
+  if (detections.length === 0) {
+    const empty: PageTranslation = {
+      imageHash: pageHash,
+      sourceLang: "und",
+      targetLang: providerSettings.targetLang,
+      regions: [],
+      model,
+      provider: providerSettings.provider,
+      createdAt: Date.now(),
+    };
+    return { page: empty, rawPage: empty, providerCalls: 0 };
+  }
+
+  const [sheets, contextBlob] = await Promise.all([
+    renderCropSheets(blob, detections, {
+      jpegQuality: Math.max(0.85, settings.jpegQuality),
+    }),
+    renderContextThumbnail(blob),
+  ]);
+
+  if (signal.aborted) {
+    throw new ProviderError("aborted", "Request aborted", {
+      provider: providerSettings.provider,
+    });
+  }
+
+  const provider = createProvider(providerSettings);
+  const gate = getRateGate();
+  const cropResults = await Promise.all(
+    sheets.map((sheet) =>
+      callWithRateGate(gate, signal, () =>
+        provider.translateCrops(
+          {
+            sheetBlob: sheet.blob,
+            indices: sheet.plan.cells.map((c) => c.index),
+            contextBlob,
+          },
+          providerSettings,
+          signal,
+        ),
+      ),
+    ),
+  );
+
+  const merged = assembleHybridPage(detections, cropResults, {
+    imageHash: pageHash,
+    targetLang: providerSettings.targetLang,
+    model,
+    provider: providerSettings.provider,
+  });
+  const snapped = await snapPageRegions(blob, merged, undefined, "hybrid");
+  log.debug(
+    `hybrid translated: ${snapped.regions.length}/${detections.length} regions across ${sheets.length} sheet(s)`,
+  );
+  return { page: snapped, rawPage: merged, providerCalls: sheets.length };
+}
+
 // --- Multi-page batch execution (F12, PROMPTS §4.2) -------------------------
 
 /** A single-tile batch member paired with its already-prepped image. */
@@ -882,6 +1083,9 @@ export async function translateImage(
     readingDirection: providerSettings.readingDirection,
     sourceLangHint: providerSettings.sourceLangHint,
     promptVersion: PROMPT_VERSION,
+    detectionMode: settings.detectionMode,
+    detectorModel: settings.detectorModel,
+    cropPromptVersion: CROP_PROMPT_VERSION,
   });
 
   const lookup = await cacheLookup(cacheKey);
@@ -1044,7 +1248,10 @@ async function runTranslateMiss(
   let page: PageTranslation;
   let rawPage: PageTranslation; // §3: pre-snap regions cached alongside the page
   try {
-    if (batchEligible(priority, settings.pagesPerRequest)) {
+    if (
+      settings.detectionMode === "vlm" &&
+      batchEligible(priority, settings.pagesPerRequest)
+    ) {
       // Batch path (F12): group with other eligible priority-2 misses. The group
       // task (executeBatchGroup) fires onStarted, makes ONE provider request via
       // translateBatch, records ONE usage event for the whole call, snaps, and
@@ -1068,7 +1275,9 @@ async function runTranslateMiss(
           // exactly when the job leaves the wait list — the precise "started"
           // boundary the pause feature keys on (Phase 7.4).
           onStarted?.();
-          return translatePrepared(blob, pageHash, settings, providerSettings, qSignal);
+          return settings.detectionMode === "vlm"
+            ? translatePrepared(blob, pageHash, settings, providerSettings, qSignal)
+            : translateHybridPrepared(blob, pageHash, settings, providerSettings, qSignal);
         },
         priority,
         signal,
@@ -1133,6 +1342,13 @@ export function errorToTranslateResult(err: unknown): TranslatePageResult {
   }
   if (err instanceof ProviderError) {
     return { ok: false, errorKind: err.kind, message: err.message };
+  }
+  if (err instanceof DetectorUnavailableError || err instanceof DetectorError) {
+    return {
+      ok: false,
+      errorKind: "network",
+      message: err.message,
+    };
   }
   if (err instanceof ImageFetchError) {
     // The fetch taxonomy is finer-grained than the provider one; aborted maps
@@ -1376,5 +1592,7 @@ export function createTranslateHandlers(): MessageHandlers {
       }
       return { cancelled };
     },
+
+    testDetector: (req) => testDetectorHealth(req.endpoint),
   };
 }
